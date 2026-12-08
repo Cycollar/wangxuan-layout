@@ -1,0 +1,23 @@
+name: 秀米排版问题
+description: 反馈安装、图文处理、预览或保存问题
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: 使用环境
+      description: 写明 Agent 及版本、操作系统、浏览器，以及是否能读取已登录秀米的草稿标题。
+      placeholder: DeepSeek Harness 版本，Windows 11，Edge，能读取草稿标题
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 步骤和现象
+      description: 写明执行到哪一步、预期结果、实际结果和秀米提示。
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: 可公开的复现素材
+      description: 如有截图或样稿，请遮住账号、未公开稿件和临时预览二维码。
