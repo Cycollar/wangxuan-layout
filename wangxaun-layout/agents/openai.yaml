@@ -1,0 +1,3 @@
+interface:
+  display_name: "wangxaun-Layout"
+  short_description: "在已打开的秀米中套用选定模板，完成微信公众号图文排版与预览核验"
