@@ -80,12 +80,22 @@
 
   function groupSummary(group, index) {
     const slots = [];
+    const template = document.createElement("template");
     walk(group, (key, value, path) => {
-      if (/^txt\d+$/.test(key) && typeof value?.text === "string") {
-        slots.push({ path, field: "text", sample: value.text.slice(0, 120) });
+      const branch = path.lastIndexOf("items");
+      const position = { index: slots.length, path };
+      if (branch >= 0 && Number.isInteger(path[branch + 1])) {
+        position.itemPath = path.slice(0, branch + 2);
       }
-      if (/^img\d+$/.test(key) && typeof value?.src === "string") {
-        slots.push({ path, field: "src" });
+      if (/^txt\d+$/.test(key) && typeof value?.text === "string") {
+        template.innerHTML = value.text;
+        slots.push({
+          ...position, kind: "text", field: "text", sample: value.text.slice(0, 120),
+          characters: [...template.content.textContent.trim()].length,
+          paragraphs: template.content.querySelectorAll("p").length,
+        });
+      } else if (/^img\d+$/.test(key) && typeof value?.src === "string") {
+        slots.push({ ...position, kind: "image", field: "src" });
       }
     });
     return { index, template: group?._comp?.tplId ?? null, slots };
@@ -107,6 +117,54 @@
     return String(text).replace(/[&<>"']/g, (character) => entities[character]);
   }
 
+  async function fingerprint(items) {
+    const content = JSON.stringify(items, (key, value) => {
+      if (key === "$$hashKey" || key === "_$uuid") return undefined;
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.keys(value).sort().map((name) => [name, value[name]]));
+    });
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(content));
+    const sha256 = [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    return { groups: items.length, sha256 };
+  }
+
+  function prepareRanges(items, operations) {
+    if (!Array.isArray(operations) || operations.length === 0) {
+      throw new BatchError("INVALID_RANGE", "请提供至少一个替换范围");
+    }
+    const ranges = operations.map((operation) => {
+      const { start, removeCount, groups } = operation ?? {};
+      if (!Number.isInteger(start) || !Number.isInteger(removeCount) ||
+          start < 0 || removeCount < 0 || start + removeCount > items.length ||
+          !Array.isArray(groups) || groups.length === 0) {
+        throw new BatchError("INVALID_RANGE", "请提供有效的替换范围及待写入的模板组件");
+      }
+      return { start, removeCount, inserted: JSON.parse(serialize(groups)) };
+    });
+    ranges.sort((left, right) => left.start - right.start);
+
+    const used = new Set();
+    walk(items, (key, value) => { if (key === "_$uuid") used.add(value); });
+    let previous;
+    for (const range of ranges) {
+      if (previous && (range.start === previous.start || range.start < previous.start + previous.removeCount)) {
+        throw new BatchError("OVERLAPPING_RANGES", "替换范围重叠或共用起点，请按原始组件下标重新生成计划");
+      }
+      previous = range;
+      for (const group of range.inserted) {
+        if (!group?._comp?._$uuid) throw new BatchError("MISSING_COMPONENT_ID", "写入项缺少原生组件标识");
+        walk(group, (key, value) => {
+          if (key !== "_$uuid") return;
+          if (typeof value !== "string" || used.has(value)) {
+            throw new BatchError("INVALID_COMPONENT_ID", "写入项含无效或重复的组件标识，请逐组重新 clone");
+          }
+          used.add(value);
+        });
+      }
+    }
+    return ranges;
+  }
+
   function open(expectedHash) {
     const metrics = {};
     const { desk, items, original, baseline } = trace("open", metrics, () => {
@@ -124,9 +182,36 @@
       }
     }
 
+    function write(operations, singleRange = false) {
+      if (applied) throw new BatchError("ALREADY_APPLIED", "本次已写入，请重新打开批量会话");
+      requireCurrent(original);
+      const ranges = prepareRanges(items, operations);
+      const before = items.slice();
+      const nextItems = before.slice();
+      for (const { start, removeCount, inserted } of [...ranges].reverse()) {
+        nextItems.splice(start, removeCount, ...inserted);
+      }
+      const changes = ranges.map(({ start, removeCount, inserted }) => ({
+        start, removed: removeCount, inserted: inserted.length,
+      }));
+      const next = serialize(nextItems);
+      desk.$apply(() => {
+        items.splice(0, items.length, ...nextItems);
+        applied = { before, next, changes, singleRange };
+      });
+      return singleRange ? changes[0] : changes;
+    }
+
     return Object.freeze({
       describe: () => trace("describe", { modelGroups: baseline.length }, () => baseline.map(groupSummary)),
+      inspect: (index) => trace("inspect", { sourceIndex: Number.isInteger(index) ? index : null }, () => {
+        if (!Number.isInteger(index) || index < 0 || index >= baseline.length) {
+          throw new BatchError("INVALID_RANGE", "请提供有效的顶层组下标");
+        }
+        return JSON.parse(serialize(baseline[index]));
+      }),
       snapshot: () => trace("snapshot", { modelGroups: baseline.length }, () => JSON.parse(original)),
+      fingerprint: () => fingerprint(baseline),
       clone: (index) => trace("clone", { sourceIndex: Number.isInteger(index) ? index : null }, () => {
         const group = baseline[index];
         if (!Number.isInteger(index) || !group?._comp?._$uuid) {
@@ -138,44 +223,23 @@
         start: Number.isInteger(start) ? start : null,
         removeCount: Number.isInteger(removeCount) ? removeCount : null,
         insertCount: Array.isArray(groups) ? groups.length : null,
+      }, () => write([{ start, removeCount, groups }], true)),
+      batch: (operations) => trace("batch", {
+        rangeCount: Array.isArray(operations) ? operations.length : null,
+      }, () => write(operations)),
+      rollback: () => trace("rollback", {
+        start: applied?.singleRange ? applied.changes[0].start : null,
+        rangeCount: applied?.changes.length ?? null,
       }, () => {
-        if (applied) throw new BatchError("ALREADY_APPLIED", "本次已写入，请重新打开批量会话");
-        requireCurrent(original);
-        if (!Number.isInteger(start) || !Number.isInteger(removeCount) ||
-            start < 0 || removeCount < 0 || start + removeCount > items.length ||
-            !Array.isArray(groups) || groups.length === 0) {
-          throw new BatchError("INVALID_RANGE", "请提供有效的替换范围及待写入的模板组件");
-        }
-
-        const inserted = JSON.parse(serialize(groups));
-        const used = new Set();
-        walk(items, (key, value) => { if (key === "_$uuid") used.add(value); });
-        for (const group of inserted) {
-          if (!group?._comp?._$uuid) throw new BatchError("MISSING_COMPONENT_ID", "写入项缺少原生组件标识");
-          walk(group, (key, value) => {
-            if (key !== "_$uuid") return;
-            if (typeof value !== "string" || used.has(value)) {
-              throw new BatchError("INVALID_COMPONENT_ID", "写入项含无效或重复的组件标识，请逐组重新 clone");
-            }
-            used.add(value);
-          });
-        }
-
-        const removed = items.slice(start, start + removeCount);
-        const next = serialize([...items.slice(0, start), ...inserted, ...items.slice(start + removeCount)]);
-        desk.$apply(() => {
-          items.splice(start, removeCount, ...inserted);
-          applied = { start, removed, count: inserted.length, next };
-        });
-        return { start, removed: removed.length, inserted: inserted.length };
-      }),
-      rollback: () => trace("rollback", { start: applied?.start ?? null }, () => {
         if (!applied) throw new BatchError("NOT_APPLIED", "本次尚未写入");
-        const { start, removed, count, next } = applied;
+        const { before, next, changes, singleRange } = applied;
         requireCurrent(next);
-        desk.$apply(() => { items.splice(start, count, ...removed); });
-        applied = undefined;
-        return { start, restored: removed.length };
+        desk.$apply(() => {
+          items.splice(0, items.length, ...before);
+          applied = undefined;
+        });
+        const restored = changes.reduce((count, change) => count + change.removed, 0);
+        return singleRange ? { start: changes[0].start, restored } : { ranges: changes.length, restored };
       }),
     });
   }

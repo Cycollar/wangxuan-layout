@@ -7,12 +7,13 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 
-BROWSER_STAGES = {"open", "describe", "snapshot", "clone", "apply", "rollback"}
+BROWSER_STAGES = {"open", "describe", "inspect", "snapshot", "clone", "apply", "batch", "rollback"}
 BROWSER_METRICS = {
     "paperRoots", "editorDesks", "canvasGroups", "modelGroups",
-    "sourceIndex", "start", "removeCount", "insertCount",
+    "sourceIndex", "start", "removeCount", "insertCount", "rangeCount",
 }
 STATUS = ("start", "ok", "error", "skipped")
 
@@ -55,7 +56,8 @@ def clean_browser_event(event):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("start")
+    start = commands.add_parser("start")
+    start.add_argument("--dir", type=Path, help="Writable parent directory for this run")
     note = commands.add_parser("note")
     note.add_argument("log", type=Path)
     note.add_argument("stage")
@@ -69,9 +71,19 @@ def main():
 
     try:
         if args.action == "start":
-            path = Path(tempfile.mkdtemp(prefix="xiumi-layout-")) / "run.jsonl"
-            path.touch(exist_ok=False)
-            append_entries(path, [{"time": now(), "source": "agent", "stage": "run", "status": "start"}])
+            try:
+                if args.dir is None:
+                    directory = Path(tempfile.mkdtemp(prefix="xiumi-layout-"))
+                else:
+                    directory = args.dir.resolve(strict=True) / f"xiumi-layout-{uuid4().hex}"
+                    directory.mkdir()
+                path = directory / "run.jsonl"
+                with path.open("x", encoding="utf-8", newline="\n") as output:
+                    output.write(json.dumps({
+                        "time": now(), "source": "agent", "stage": "run", "status": "start",
+                    }) + "\n")
+            except OSError as error:
+                raise ValueError(f"{error}\n请用 start --dir <已有可写目录> 指定日志位置。") from error
             print(path)
         elif args.action == "note":
             if not re.fullmatch(r"[a-z][a-z_0-9]{0,63}", args.stage):

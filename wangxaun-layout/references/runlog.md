@@ -12,6 +12,8 @@ python -X utf8 scripts/xiumi_runlog.py note $log target ok --detail '已核对�
 python -X utf8 scripts/xiumi_runlog.py note $log trial start
 ```
 
+若系统临时目录在 DSH 等环境中不可写，用 `start --dir '已有可写的父目录'`。每次仍创建独立的任务目录。
+
 对可能中断的操作先记 `start`，看到结果再记 `ok` 或 `error`。可选环节跳过时用 `skipped` 并注明理由。失败后另记重试或改走页面操作的结果，让旧错误和恢复记录都保留下来。
 
 | 阶段 | 日志需要说明的内容 |
@@ -20,8 +22,8 @@ python -X utf8 scripts/xiumi_runlog.py note $log trial start
 | `assets` | 图片预期数量、上传或复用成功的数量、缺失位置。 |
 | `trial`、`compose` | 使用脚本或页面控件。试排是否在画布可编辑，批量写入的范围，失败后是否回退或切换方式。 |
 | `metadata` | 标题、摘要和分享封面是否换成稿件信息，是否发现模板示例仍在。 |
-| `preview` | 手机预览是否打开，首屏、中段、末屏是否通过，问题出现的位置和表现。 |
-| `save`、`reopen` | 两步分别记录。写明所见保存回执，以及重新打开后查到的内容和图片情况。 |
+| `preview` | 手机预览是否打开，首屏、中段、末屏是否通过。采用外框版式时，记录图文是否同框、边线是否连续，以及漏框或断框的位置。 |
+| `save`、`reopen` | 分别记录保存前基线比对、保存回执，以及独立重开后的内容和图片情况。 |
 
 ## 合并脚本事件
 
@@ -32,6 +34,6 @@ python -X utf8 scripts/xiumi_runlog.py import-browser $log $browserEventsFile
 Get-Content -LiteralPath $log -Encoding UTF8 -Tail 20
 ```
 
-出现 `WRONG_DRAFT` 时检查 URL 与前台标签页。`EDITOR_UNRECOGNIZED` 或 `MODEL_MISMATCH` 时看已匹配的组件数，确认是否打开了编辑器、是否已插入模板、画布和模型是否一致。`STALE_DRAFT` 时重新读取正文并检查现有改动。`INVALID_RANGE`、`TEMPLATE_GROUP_INVALID` 或组件标识报错时核对组下标并重建相应组件。脚本载入或连接阶段本身失败时，Agent 用 `note` 记录错误表现及后来采取的操作。
+出现 `WRONG_DRAFT` 时检查 URL 与前台标签页。`EDITOR_UNRECOGNIZED` 或 `MODEL_MISMATCH` 时看已匹配的组件数，确认是否打开了编辑器、是否已插入模板、画布和模型是否一致。`STALE_DRAFT` 时重新读取正文并检查现有改动。`INVALID_RANGE`、`OVERLAPPING_RANGES`、`TEMPLATE_GROUP_INVALID` 或组件标识报错时核对原始组下标并重建相应组件。脚本载入或连接阶段本身失败时，Agent 用 `note` 记录错误表现及后来采取的操作。
 
 交付时给出日志路径及最后一个完成阶段。未完成时说明当前卡在哪个阶段、最近的错误码或页面现象，并注明重试或退出前可确认的草稿状态。

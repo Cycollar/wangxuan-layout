@@ -3,6 +3,7 @@
 import argparse
 import json
 import posixpath
+import re
 from pathlib import Path
 from urllib.parse import unquote
 from xml.etree import ElementTree
@@ -15,16 +16,20 @@ DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 WORD_DRAWING = "{http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing}"
 VML = "{urn:schemas-microsoft-com:vml}"
 HIDDEN = {WORD + "del", WORD + "moveFrom"}
+CAPTION_STYLES = {"caption", "题注", "图注"}
+FIGURE_FIELD = re.compile(r'\bSEQ\s+(?:"(?:Figure|图)"|(?:Figure|图)(?=\s|$))', re.IGNORECASE)
+FIGURE_LABEL = re.compile(r"^(?:图\s*|Figure\s+|Fig\.\s*)\d[\d.\-–]*(?:[:：.、\s]|$)", re.IGNORECASE)
+TABLE_LABEL = re.compile(r"^(?:表\s*|Table\s+)\d", re.IGNORECASE)
 
 
-def body_paragraphs(element):
+def body_paragraphs(element, container=None):
     if element.tag in HIDDEN:
         return
     if element.tag == WORD + "p":
-        yield element
+        yield element, container
         return
     for child in element:
-        yield from body_paragraphs(child)
+        yield from body_paragraphs(child, element)
 
 
 def paragraph_parts(paragraph):
@@ -62,6 +67,37 @@ def paragraph_parts(paragraph):
     return parts
 
 
+def word_caption_styles(archive, members):
+    result = set(CAPTION_STYLES)
+    if "word/styles.xml" not in members:
+        return result
+    try:
+        styles = ElementTree.fromstring(archive.read("word/styles.xml"))
+    except ElementTree.ParseError:
+        return result
+    for style in styles.findall(WORD + "style"):
+        name = style.find(WORD + "name")
+        style_id = style.get(WORD + "styleId")
+        if style_id and name is not None and name.get(WORD + "val", "").casefold() in CAPTION_STYLES:
+            result.add(style_id.casefold())
+    return result
+
+
+def caption_source(paragraph, text, styles):
+    if TABLE_LABEL.match(text):
+        return None
+    fields = [node.get(WORD + "instr", "") for node in paragraph.iter(WORD + "fldSimple")]
+    fields.append("".join(node.text or "" for node in paragraph.iter(WORD + "instrText")))
+    if any(FIGURE_FIELD.search(field) for field in fields):
+        return "word_field"
+    style = paragraph.find(f"{WORD}pPr/{WORD}pStyle")
+    if style is not None and style.get(WORD + "val", "").casefold() in styles:
+        return "word_style"
+    if FIGURE_LABEL.match(text):
+        return "adjacent_label"
+    return None
+
+
 def extract(source, output):
     with ZipFile(source) as archive:
         document = ElementTree.fromstring(archive.read("word/document.xml"))
@@ -70,6 +106,7 @@ def extract(source, output):
             raise ValueError("The Word document has no supported body.")
         rel_path = "word/_rels/document.xml.rels"
         members = set(archive.namelist())
+        caption_styles = word_caption_styles(archive, members)
         relationships = {}
         if rel_path in members:
             root = ElementTree.fromstring(archive.read(rel_path))
@@ -77,10 +114,14 @@ def extract(source, output):
 
         assets = {}
         paragraphs = []
+        images = []
         warnings = []
-        for index, paragraph in enumerate(body_paragraphs(body), start=1):
+        previous_container = None
+        previous_images = []
+        for index, (paragraph, container) in enumerate(body_paragraphs(body), start=1):
             parts = paragraph_parts(paragraph)
-            for part in parts:
+            occurrences = []
+            for part_index, part in enumerate(parts):
                 if "relationship" not in part:
                     continue
                 relation = relationships.get(part["relationship"], {})
@@ -91,12 +132,23 @@ def extract(source, output):
                 if relation.get("TargetMode") == "External" or archive_path not in members:
                     warnings.append(f"Paragraph {index}: image must be checked in Word.")
                     part["file"] = None
-                    continue
-                if archive_path not in assets:
-                    suffix = Path(archive_path).suffix.lower()
-                    assets[archive_path] = f"image-{len(assets) + 1:02d}{suffix}"
-                part["file"] = assets[archive_path]
+                else:
+                    if archive_path not in assets:
+                        suffix = Path(archive_path).suffix.lower()
+                        assets[archive_path] = f"image-{len(assets) + 1:02d}{suffix}"
+                    part["file"] = assets[archive_path]
+                occurrences.append({"file": part["file"], "paragraph": index, "part": part_index, "caption": None})
             paragraphs.append({"index": index, "parts": parts})
+            images.extend(occurrences)
+
+            text = "".join(part.get("text", "") for part in parts).strip()
+            if container is previous_container and len(previous_images) == 1 and text and not occurrences:
+                source_type = caption_source(paragraph, text, caption_styles)
+                if source_type:
+                    previous_images[0].update(caption=text, captionParagraph=index, captionSource=source_type)
+            if container is not previous_container or occurrences or text:
+                previous_images = occurrences
+            previous_container = container
 
         for tag, label in [("tbl", "tables"), ("hyperlink", "hyperlinks"), ("ins", "tracked revisions"),
                            ("del", "tracked revisions"), ("commentRangeStart", "comments"),
@@ -109,7 +161,7 @@ def extract(source, output):
         output.mkdir(parents=True, exist_ok=False)
         for archive_path, filename in assets.items():
             (output / filename).write_bytes(archive.read(archive_path))
-        manifest = {"paragraphs": paragraphs, "warnings": warnings}
+        manifest = {"paragraphs": paragraphs, "images": images, "warnings": warnings}
         (output / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
