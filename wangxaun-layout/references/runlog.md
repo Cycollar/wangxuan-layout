@@ -1,0 +1,37 @@
+# 运行日志
+
+每次使用技能排版时，把一个 `run.jsonl` 保存在本次任务的临时目录。日志每行是一条带 UTC 时间的事件，记录阶段、结果、观察到的现象和必要的计数。完整稿件、图片地址、账号信息、组件备份和原始页面数据单独留在任务素材中。
+
+## 创建与追加
+
+以下是 PowerShell 示例，从技能目录运行。其他环境同样可用 Python 3，记住 `start` 返回的路径并在后续命令中复用。没有可用的文件写入工具时，在聊天中用同样的字段保留操作结果和失败原因。
+
+```powershell
+$log = python -X utf8 scripts/xiumi_runlog.py start
+python -X utf8 scripts/xiumi_runlog.py note $log target ok --detail '已核对目标为当前可编辑草稿'
+python -X utf8 scripts/xiumi_runlog.py note $log trial start
+```
+
+对可能中断的操作先记 `start`，看到结果再记 `ok` 或 `error`。可选环节跳过时用 `skipped` 并注明理由。失败后另记重试或改走页面操作的结果，让旧错误和恢复记录都保留下来。
+
+| 阶段 | 日志需要说明的内容 |
+| --- | --- |
+| `target`、`template` | 是否确认了目标草稿。模板来自样刊、收藏或系统组件，是否确实进入正文。 |
+| `assets` | 图片预期数量、上传或复用成功的数量、缺失位置。 |
+| `trial`、`compose` | 使用脚本或页面控件。试排是否在画布可编辑，批量写入的范围，失败后是否回退或切换方式。 |
+| `metadata` | 标题、摘要和分享封面是否换成稿件信息，是否发现模板示例仍在。 |
+| `preview` | 手机预览是否打开，首屏、中段、末屏是否通过，问题出现的位置和表现。 |
+| `save`、`reopen` | 两步分别记录。写明所见保存回执，以及重新打开后查到的内容和图片情况。 |
+
+## 合并脚本事件
+
+浏览器批量脚本自动记录组件定位、探查、快照、克隆、写入和回退。读取 `XiumiBatch.log()` 并把返回的 JSON 数组传给现有浏览器工具，或在 Console 执行 `copy(JSON.stringify(XiumiBatch.log()))`。把结果写入本次任务的临时 `browser-events.json`，再导入同一日志。可以重复导入，同一条浏览器事件只写一次。刷新或关闭标签页前导出，浏览器事件暂存在当前页面内存中。
+
+```powershell
+python -X utf8 scripts/xiumi_runlog.py import-browser $log $browserEventsFile
+Get-Content -LiteralPath $log -Encoding UTF8 -Tail 20
+```
+
+出现 `WRONG_DRAFT` 时检查 URL 与前台标签页。`EDITOR_UNRECOGNIZED` 或 `MODEL_MISMATCH` 时看已匹配的组件数，确认是否打开了编辑器、是否已插入模板、画布和模型是否一致。`STALE_DRAFT` 时重新读取正文并检查现有改动。`INVALID_RANGE`、`TEMPLATE_GROUP_INVALID` 或组件标识报错时核对组下标并重建相应组件。脚本载入或连接阶段本身失败时，Agent 用 `note` 记录错误表现及后来采取的操作。
+
+交付时给出日志路径及最后一个完成阶段。未完成时说明当前卡在哪个阶段、最近的错误码或页面现象，并注明重试或退出前可确认的草稿状态。
