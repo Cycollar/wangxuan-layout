@@ -28,7 +28,7 @@ node scripts/xiumi_cdp.mjs probe --draft $draft
 
 ## 执行批量脚本
 
-在任务临时目录写 UTF-8 脚本文件。脚本体支持 `await`，用 `return` 返回所需的 JSON 数据。以下用 `location.hash` 取已由接入脚本核对的草稿片段。
+在本次[任务缓存](runlog.md#创建与追加)的 `cache/` 写 UTF-8 脚本文件。脚本体支持 `await`，用 `return` 返回所需的 JSON 数据。以下用 `location.hash` 取已由接入脚本核对的草稿片段。
 
 ```js
 const batch = XiumiBatch.open(location.hash);
@@ -39,7 +39,7 @@ return batch.describe();
 node scripts/xiumi_cdp.mjs run --draft $draft --script $taskScript
 ```
 
-标准输出是含 `target` 和 `value` 的 JSON，错误输出带错误码。同一页面的多次调用共用页面上下文，可把待回退的试排会话显式存入 `globalThis`。切换、刷新或关闭页面前，用独立脚本体 `return XiumiBatch.log();` 收集 `value` 数组并导入[运行日志](runlog.md)。组件快照及任务脚本放在本次任务目录，日志只记录结果。超时后先检查画布和日志，再决定是否重试写入。
+标准输出是含 `target` 和 `value` 的 JSON，错误输出带错误码。同一页面的多次调用共用页面上下文，可把待回退的试排会话显式存入 `globalThis`。切换、刷新或关闭页面前，用独立脚本体 `return XiumiBatch.log();` 收集 `value` 数组并导入[运行日志](runlog.md)。超时后先检查画布和日志，再决定是否重试写入。
 
 通过预检后，按[浏览器内批量排版](browser-batch.md)试排、核对预览和保存。调试连接不可用时，继续用可用的页面控件处理。
 
@@ -55,7 +55,7 @@ node scripts/xiumi_cdp.mjs upload --draft $draft --library personal -- $files
 
 ## 核对本地文件和线上地址
 
-能从秀米回执逐项确认时，在任务目录把对应的本地路径和线上地址记入 `receipts`。缺少逐项回执时，可用同一图库范围内的上传前、上传后地址列表 `before` 和 `after`。从本批上传成功提示、图库列表或缩略图取得地址，并确认新增条目来自本批，避免把历史图库、其他编辑者上传的图片或画布图片混进来。
+能从秀米回执逐项确认时，在本次 `cache/` 的观察清单中把对应的本地路径和线上地址记入 `receipts`。缺少逐项回执时，可用同一图库范围内的上传前、上传后地址列表 `before` 和 `after`。从本批上传成功提示、图库列表或缩略图取得地址，并确认新增条目来自本批，避免把历史图库、其他编辑者上传的图片或画布图片混进来。
 
 ```json
 {
@@ -69,4 +69,4 @@ node scripts/xiumi_cdp.mjs upload --draft $draft --library personal -- $files
 python -X utf8 scripts/xiumi_assets.py $observedJson $files
 ```
 
-脚本优先用逐项回执，其次只用本批新增 URL 中唯一匹配的 `-sz_<字节数>`。`batch_unique_size` 适用于已确认来自本批且按原始字节数命名的地址。重名、同大小冲突、压缩或缺少大小标记时，从图库逐项核对 `ambiguous` 和 `unconfirmed` 的文件。确认后才写入组件的 `img.src`。完整 URL 与素材清单留在任务目录，运行日志记录计数即可。
+脚本优先用逐项回执，其次只用本批新增 URL 中唯一匹配的 `-sz_<字节数>`。`batch_unique_size` 适用于已确认来自本批且按原始字节数命名的地址。重名、同大小冲突、压缩或缺少大小标记时，从图库逐项核对 `ambiguous` 和 `unconfirmed` 的文件。确认后才写入组件的 `img.src`。运行日志记录计数即可。

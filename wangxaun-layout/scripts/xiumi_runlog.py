@@ -1,8 +1,10 @@
-"""Write a local JSON Lines log for one Xiumi layout run."""
+"""Manage the local log and disposable cache for one Xiumi layout run."""
 
 import argparse
 import json
 import re
+import shutil
+import stat
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -16,6 +18,7 @@ BROWSER_METRICS = {
     "sourceIndex", "start", "removeCount", "insertCount", "rangeCount",
 }
 STATUS = ("start", "ok", "error", "skipped")
+CACHE_NAME = "cache"
 
 
 def now():
@@ -28,6 +31,31 @@ def append_entries(path, entries):
     with path.open("a", encoding="utf-8", newline="\n") as output:
         for entry in entries:
             output.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def finish_run(log):
+    directory = log.parent.resolve(strict=True)
+    if (log.name != "run.jsonl" or not directory.name.startswith("xiumi-layout-")
+            or log.resolve(strict=True) != directory / log.name):
+        raise ValueError("请使用本次 start 返回的日志路径")
+    with log.open(encoding="utf-8") as source:
+        first_line = source.readline()
+    initial = json.loads(first_line) if first_line else {}
+    if (not isinstance(initial, dict) or initial.get("source") != "agent"
+            or initial.get("stage") != "run" or initial.get("status") != "start"
+            or initial.get("cache") != CACHE_NAME):
+        raise ValueError("此日志没有由 start 创建的任务缓存")
+
+    cache = directory / CACHE_NAME
+    try:
+        info = cache.lstat()
+    except FileNotFoundError:
+        return "skipped", "本次任务缓存已清理"
+    is_reparse_point = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    if not stat.S_ISDIR(info.st_mode) or is_reparse_point or cache.resolve(strict=True) != cache:
+        raise ValueError("任务缓存路径已变化，请保留现有文件并检查目录")
+    shutil.rmtree(cache)
+    return "ok", "已清理本次任务缓存"
 
 
 def clean_browser_event(event):
@@ -67,6 +95,8 @@ def main():
     browser = commands.add_parser("import-browser")
     browser.add_argument("log", type=Path)
     browser.add_argument("events", help="UTF-8 JSON file or - for standard input")
+    finish = commands.add_parser("finish", help="Clean the completed run's disposable cache")
+    finish.add_argument("log", type=Path)
     args = parser.parse_args()
 
     try:
@@ -77,10 +107,11 @@ def main():
                 else:
                     directory = args.dir.resolve(strict=True) / f"xiumi-layout-{uuid4().hex}"
                     directory.mkdir()
+                (directory / CACHE_NAME).mkdir()
                 path = directory / "run.jsonl"
                 with path.open("x", encoding="utf-8", newline="\n") as output:
                     output.write(json.dumps({
-                        "time": now(), "source": "agent", "stage": "run", "status": "start",
+                        "time": now(), "source": "agent", "stage": "run", "status": "start", "cache": CACHE_NAME,
                     }) + "\n")
             except OSError as error:
                 raise ValueError(f"{error}\n请用 start --dir <已有可写目录> 指定日志位置。") from error
@@ -96,6 +127,12 @@ def main():
             if args.detail:
                 entry["detail"] = args.detail
             append_entries(args.log, [entry])
+        elif args.action == "finish":
+            status, detail = finish_run(args.log)
+            append_entries(args.log, [{
+                "time": now(), "source": "agent", "stage": "cleanup", "status": status, "detail": detail,
+            }])
+            print(detail)
         else:
             if args.events == "-":
                 incoming = json.load(sys.stdin)
