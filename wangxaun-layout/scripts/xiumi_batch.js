@@ -91,6 +91,7 @@
         template.innerHTML = value.text;
         slots.push({
           ...position, kind: "text", field: "text", sample: value.text.slice(0, 120),
+          plain: template.content.textContent.trim().slice(0, 40),
           characters: [...template.content.textContent.trim()].length,
           paragraphs: template.content.querySelectorAll("p").length,
         });
@@ -128,7 +129,7 @@
     return { groups: items.length, sha256 };
   }
 
-  function prepareRanges(items, operations) {
+  function prepareRanges(items, operations, allowRemoval = false) {
     if (!Array.isArray(operations) || operations.length === 0) {
       throw new BatchError("INVALID_RANGE", "请提供至少一个替换范围");
     }
@@ -136,7 +137,7 @@
       const { start, removeCount, groups } = operation ?? {};
       if (!Number.isInteger(start) || !Number.isInteger(removeCount) ||
           start < 0 || removeCount < 0 || start + removeCount > items.length ||
-          !Array.isArray(groups) || groups.length === 0) {
+          !Array.isArray(groups) || (!groups.length && !allowRemoval)) {
         throw new BatchError("INVALID_RANGE", "请提供有效的替换范围及待写入的模板组件");
       }
       return { start, removeCount, inserted: JSON.parse(serialize(groups)) };
@@ -182,10 +183,10 @@
       }
     }
 
-    function write(operations, singleRange = false) {
+    function write(operations, singleRange = false, allowRemoval = false) {
       if (applied) throw new BatchError("ALREADY_APPLIED", "本次已写入，请重新打开批量会话");
       requireCurrent(original);
-      const ranges = prepareRanges(items, operations);
+      const ranges = prepareRanges(items, operations, allowRemoval);
       const before = items.slice();
       const nextItems = before.slice();
       for (const { start, removeCount, inserted } of [...ranges].reverse()) {
@@ -227,6 +228,13 @@
       batch: (operations) => trace("batch", {
         rangeCount: Array.isArray(operations) ? operations.length : null,
       }, () => write(operations)),
+      // Move only the two verified native favorites. Never rewrite unrelated groups.
+      footer: (indices, pair) => trace("batch", {rangeCount: 3}, () => {
+        if (new Set(indices).size !== 2 || indices.length !== 2 || pair.length !== 2)
+          throw new BatchError("INVALID_RANGE", "请核对落款及名片");
+        return write([...indices.map(start => ({start, removeCount: 1, groups: []})),
+          {start: baseline.length, removeCount: 0, groups: pair}], false, true);
+      }),
       rollback: () => trace("rollback", {
         start: applied?.singleRange ? applied.changes[0].start : null,
         rangeCount: applied?.changes.length ?? null,
@@ -246,7 +254,8 @@
 
   globalThis.XiumiBatch = Object.freeze({
     open,
+    cloneGroup,
     escapeText,
-    log: () => JSON.parse(JSON.stringify(journal)),
+    log: (start = 0) => JSON.parse(JSON.stringify(journal.slice(start))),
   });
 })();

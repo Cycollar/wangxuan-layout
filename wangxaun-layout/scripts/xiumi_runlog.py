@@ -1,6 +1,7 @@
 """Manage the local log and disposable cache for one Xiumi layout run."""
 
 import argparse
+from collections import Counter
 import json
 import re
 import shutil
@@ -81,6 +82,58 @@ def clean_browser_event(event):
     return entry
 
 
+def import_browser(log, incoming):
+    """Merge validated batch events, including repeated snapshots of a live tab."""
+    if not isinstance(incoming, list):
+        raise ValueError("浏览器日志必须是 JSON 数组")
+    recorded = {json.loads(line).get("id") for line in log.read_text(encoding="utf-8").splitlines()}
+    entries = []
+    for item in incoming:
+        entry = clean_browser_event(item)
+        if entry["id"] not in recorded:
+            entries.append(entry)
+            recorded.add(entry["id"])
+    append_entries(log, entries)
+    return len(entries)
+
+
+def timing_report(log):
+    """Summarize one job. Union overlapping method times and keep untimed gaps separate."""
+    spans, calls, errors = [], [], Counter()
+    with log.open(encoding="utf-8") as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event.get("source") != "agent":
+                continue
+            when = datetime.fromisoformat(event["time"].replace("Z", "+00:00"))
+            end = round(when.timestamp() * 1000)
+            stage, status = event["stage"], event["status"]
+            duration = event.get("elapsed_ms")
+            if status == "error":
+                errors[(stage, event.get("code") or event.get("error") or "unknown")] += 1
+            if type(duration) is int and duration >= 0:
+                calls.append({"stage":stage, "status":status, "ms":duration})
+            else:
+                duration = 0
+            spans.append((end-duration, end, f"{stage}.{status}"))
+    if not spans:
+        raise ValueError("没有可统计的排版阶段")
+    start = cursor = min(s[1] for s in spans)
+    previous, gaps = "run.start", []
+    for begin, end, label in sorted(spans):
+        if begin > cursor:
+            gaps.append({"after":previous, "before":label, "ms":begin-cursor})
+        if end >= cursor:
+            cursor, previous = end, label
+    outside = sum(gap["ms"] for gap in gaps)
+    def longest(rows):
+        return sorted(rows, key=lambda r: r["ms"], reverse=True)[:5]
+
+    return {"wall_ms":cursor-start, "timed_ms":cursor-start-outside, "untimed_ms":outside,
+            "longest_calls":longest(calls), "longest_gaps":longest(gaps),
+            "errors":[{"stage":s, "code":c, "count":n} for (s,c),n in errors.most_common()]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -95,6 +148,8 @@ def main():
     browser = commands.add_parser("import-browser")
     browser.add_argument("log", type=Path)
     browser.add_argument("events", help="UTF-8 JSON file or - for standard input")
+    report = commands.add_parser("report", help="统计单次耗时、未计时间隔和重复错误，无需保留缓存")
+    report.add_argument("log", type=Path)
     finish = commands.add_parser("finish", help="Clean the completed run's disposable cache")
     finish.add_argument("log", type=Path)
     args = parser.parse_args()
@@ -127,6 +182,8 @@ def main():
             if args.detail:
                 entry["detail"] = args.detail
             append_entries(args.log, [entry])
+        elif args.action == "report":
+            print(json.dumps(timing_report(args.log), ensure_ascii=False, indent=2))
         elif args.action == "finish":
             status, detail = finish_run(args.log)
             append_entries(args.log, [{
@@ -138,17 +195,7 @@ def main():
                 incoming = json.load(sys.stdin)
             else:
                 incoming = json.loads(Path(args.events).read_text(encoding="utf-8-sig"))
-            if not isinstance(incoming, list):
-                raise ValueError("浏览器日志必须是 JSON 数组")
-            recorded = {json.loads(line).get("id") for line in args.log.read_text(encoding="utf-8").splitlines()}
-            entries = []
-            for item in incoming:
-                entry = clean_browser_event(item)
-                if entry["id"] not in recorded:
-                    entries.append(entry)
-                    recorded.add(entry["id"])
-            append_entries(args.log, entries)
-            print(len(entries))
+            print(import_browser(args.log, incoming))
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

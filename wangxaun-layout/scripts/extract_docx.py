@@ -32,15 +32,33 @@ def body_paragraphs(element, container=None):
         yield from body_paragraphs(child, element)
 
 
-def paragraph_parts(paragraph):
-    def walk(node):
+def is_on(flag):
+    return flag is not None and flag.get(WORD + "val", "1").lower() not in ("false", "0", "off")
+
+
+def paragraph_parts(paragraph, relationships=None, bold_styles=()):
+    # Keep the original part indices. Runs are hints for the fast plan, not a
+    # replacement for checking Word's inherited styles, links and revisions.
+    p_style = paragraph.find(f"{WORD}pPr/{WORD}pStyle")
+    paragraph_bold = p_style is not None and p_style.get(WORD + "val") in bold_styles
+
+    def walk(node, bold=paragraph_bold, href=None):
         if node.tag in HIDDEN or node.tag == WORD + "p":
             return
+        if node.tag == WORD + "r":
+            flag = node.find(f"{WORD}rPr/{WORD}b")
+            style = node.find(f"{WORD}rPr/{WORD}rStyle")
+            if flag is not None:
+                bold = is_on(flag)
+            elif style is not None and style.get(WORD + "val") in bold_styles:
+                bold = not bold
+        if node.tag == WORD + "hyperlink":
+            href = (relationships or {}).get(node.get(REL + "id"), {}).get("Target")
         if node.tag == WORD + "t":
-            yield {"text": node.text or ""}
+            yield {"text": node.text or "", "bold": bold, "href": href}
             return
         if node.tag in {WORD + "br", WORD + "cr", WORD + "tab"}:
-            yield {"text": "\t" if node.tag == WORD + "tab" else "\n"}
+            yield {"text": "\t" if node.tag == WORD + "tab" else "\n", "bold": bold, "href": href}
             return
         if node.tag in {WORD + "drawing", WORD + "pict"}:
             props = node.find(".//" + WORD_DRAWING + "docPr")
@@ -55,32 +73,54 @@ def paragraph_parts(paragraph):
                 yield {"relationship": rel_id, "alt": alt}
             return
         for child in node:
-            yield from walk(child)
+            yield from walk(child, bold, href)
 
     parts = []
     for child in paragraph:
         for part in walk(child):
-            if "text" in part and parts and "text" in parts[-1]:
-                parts[-1]["text"] += part["text"]
-            else:
+            if "text" not in part:
                 parts.append(part)
+                continue
+            if not parts or "text" not in parts[-1]:
+                parts.append({"text": "", "runs": []})
+            parts[-1]["text"] += part["text"]
+            runs = parts[-1]["runs"]
+            if runs and (runs[-1]["bold"], runs[-1]["href"]) == (part["bold"], part["href"]):
+                runs[-1]["text"] += part["text"]
+            else:
+                runs.append(part)
     return parts
 
 
-def word_caption_styles(archive, members):
+def word_styles(archive, members):
     result = set(CAPTION_STYLES)
+    bold_styles = set()
     if "word/styles.xml" not in members:
-        return result
+        return result, bold_styles
     try:
         styles = ElementTree.fromstring(archive.read("word/styles.xml"))
     except ElementTree.ParseError:
-        return result
+        return result, bold_styles
+    toggles = {}
     for style in styles.findall(WORD + "style"):
         name = style.find(WORD + "name")
         style_id = style.get(WORD + "styleId")
         if style_id and name is not None and name.get(WORD + "val", "").casefold() in CAPTION_STYLES:
             result.add(style_id.casefold())
-    return result
+        if style_id and style.get(WORD + "type") in ("character", "paragraph"):
+            base = style.find(WORD + "basedOn")
+            toggles[style_id] = (base.get(WORD + "val") if base is not None else None,
+                                 is_on(style.find(f"{WORD}rPr/{WORD}b")))
+    # w:b toggles in a style chain. A directly formatted run instead sets an absolute value.
+    for style_id in toggles:
+        current, active, seen = style_id, False, set()
+        while current in toggles and current not in seen:
+            seen.add(current)
+            current, toggle = toggles[current]
+            active ^= toggle
+        if active and current not in seen:
+            bold_styles.add(style_id)
+    return result, bold_styles
 
 
 def caption_source(paragraph, text, styles):
@@ -106,7 +146,7 @@ def extract(source, output):
             raise ValueError("The Word document has no supported body.")
         rel_path = "word/_rels/document.xml.rels"
         members = set(archive.namelist())
-        caption_styles = word_caption_styles(archive, members)
+        caption_styles, bold_styles = word_styles(archive, members)
         relationships = {}
         if rel_path in members:
             root = ElementTree.fromstring(archive.read(rel_path))
@@ -119,7 +159,7 @@ def extract(source, output):
         previous_container = None
         previous_images = []
         for index, (paragraph, container) in enumerate(body_paragraphs(body), start=1):
-            parts = paragraph_parts(paragraph)
+            parts = paragraph_parts(paragraph, relationships, bold_styles)
             occurrences = []
             for part_index, part in enumerate(parts):
                 if "relationship" not in part:
