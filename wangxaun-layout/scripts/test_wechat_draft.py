@@ -4,6 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from playwright.sync_api import sync_playwright
+from xiumi_edge import edge_args
 from wechat_progress import checkpoint, progress
 from xiumi_runlog import timing_report
 
@@ -24,7 +25,7 @@ class Fixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.driver = sync_playwright().start()
-        cls.browser = cls.driver.chromium.launch(channel='msedge', headless=True)
+        cls.browser = cls.driver.chromium.launch(channel='msedge', headless=True, args=edge_args())
         cls.context = cls.browser.new_context()
         cls.context.route('**/*', lambda route: route.fulfill(
             content_type='text/html', body=SOURCE if 'xiumi.us/' in route.request.url else HTML))

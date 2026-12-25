@@ -11,6 +11,7 @@ from zipfile import ZipFile
 
 from PIL import Image
 from playwright.sync_api import sync_playwright
+from xiumi_edge import edge_args
 
 from xiumi_controls import CARDS, IMAGE_KEY, REFERENCE, card_identity
 from xiumi_fast import FastLayout, changed_paths, difference_kind
@@ -203,7 +204,7 @@ class FastTests(unittest.TestCase):
     def setUpClass(cls):
         pw = sync_playwright().start()
         cls.addClassCleanup(pw.stop)
-        cls.browser = pw.chromium.launch(channel="msedge")
+        cls.browser = pw.chromium.launch(channel="msedge", args=edge_args())
         cls.addClassCleanup(cls.browser.close)
         cls.images = {}
         with Image.open(REFERENCE) as ref:

@@ -2,6 +2,8 @@
 
 from io import BytesIO
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +11,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageChops
 from playwright.sync_api import sync_playwright
-from xiumi_edge import Session, draft_url
+from xiumi_edge import Session, draft_url, edge, edge_args
 from xiumi_reader import capture_phone
 
 
@@ -43,12 +45,49 @@ if(localStorage.recover){
 </script>"""
 
 
+class EdgeLifecycleTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows task switcher only")
+    def test_background_tabs_do_not_load_window_tab_manager(self):
+        # Exercise the production launcher without touching the signed-in profile.
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, LOCALAPPDATA=tmp), edge() as ctx:
+            ctx.route("**/*", lambda route: route.fulfill(content_type="text/html", body="<title>Offline</title>"))
+            for index in range(2):
+                page = ctx.new_page()
+                page.goto(f"https://example.invalid/{index}")
+            page.wait_for_timeout(2700)
+            cdp = ctx.browser.new_browser_cdp_session()
+            processes = cdp.send("SystemInfo.getProcessInfo")["processInfo"]
+            pid = next(proc["id"] for proc in processes if proc["type"] == "browser")
+
+            def loaded(module):
+                output = subprocess.check_output(
+                    ["tasklist.exe", "/fi", f"PID eq {pid}", "/m", module, "/fo", "csv", "/nh"],
+                    timeout=15, creationflags=subprocess.CREATE_NO_WINDOW).lower()
+                return b"msedge.exe" in output and module.lower().encode() in output
+
+            self.assertTrue(loaded("msedge.dll"), "Cannot verify Edge module list")
+            self.assertFalse(loaded("Windows.Internal.UI.Shell.WindowTabManager.dll"),
+                             "Check Edge tab integration after browser updates")
+
+    def test_private_launch_and_cleanup(self):
+        for visible in (False, True):
+            with self.subTest(visible=visible), patch("playwright.sync_api.sync_playwright") as start:
+                launch = start.return_value.__enter__.return_value.chromium.launch_persistent_context
+                with self.assertRaisesRegex(RuntimeError, "test interruption"):
+                    with edge(visible=visible):
+                        raise RuntimeError("test interruption")
+                opts = launch.call_args.kwargs
+                self.assertIn("--disable-features=msWindowTabManagerPublic", opts["args"])
+                self.assertEqual(opts["headless"], not visible)
+                launch.return_value.close.assert_called_once_with()
+
+
 class PipeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         pw = sync_playwright().start()
         cls.addClassCleanup(pw.stop)
-        cls.browser = pw.chromium.launch(channel="msedge")
+        cls.browser = pw.chromium.launch(channel="msedge", args=edge_args())
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):

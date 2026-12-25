@@ -2,6 +2,8 @@
 
 ## 默认用 Playwright 的 CDP 管道
 
+独立 Edge 与离线测试统一通过 `edge_args()` 启动，仅对本次进程禁用 `msWindowTabManagerPublic`，避免后台标签进入 Windows 任务切换器。保留原有 `context.close()`。不修改用户的 Alt+Tab 偏好、Edge 策略或日常浏览器。此开关属于 Edge 内部实现，升级后用独立配置和本地测试页复查浏览器主进程是否加载 `Windows.Internal.UI.Shell.WindowTabManager.dll`，退出后复查切换器。
+
 默认走[快速排版](fast.md)。已进入 `fast` 时直接用 `session, editor, page = fast.session, fast.editor, fast.page`，此时已自动完成双页核对，不再执行 `begin()`。下文 `shop`、`session` 是独立使用的兼容入口。仅在尚未连接时选择其中一个，不要重复启动 Edge，也不要要求用户先建稿。
 
 用本机 Microsoft Edge、Python 和 Python 的 `playwright` 包。先从用户指定的链接或当前编辑页读取真实草稿编号和 cube 序号。核对秀米账号、标题、模板内容和编辑范围。不要根据最新一条作品猜编号。独立配置位于 `%LOCALAPPDATA%\XiumiLayout\EdgeDebug`，首次登录后可复用，默认后台运行，不开放调试端口。原 Edge 窗口、剪贴板和鼠标均可继续使用。独立配置仅供本机排版，勿复制个人浏览器配置或导出登录凭据。

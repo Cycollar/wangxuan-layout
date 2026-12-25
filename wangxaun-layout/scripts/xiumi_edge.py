@@ -23,6 +23,12 @@ def draft_url(draft):
     return STUDIO + draft
 
 
+def edge_args():
+    # Headless Edge can still register tabs with the Windows task switcher.
+    # Scope this Edge feature switch to the automation process, never the OS.
+    return ["--no-default-browser-check", "--disable-features=msWindowTabManagerPublic"]
+
+
 @contextmanager
 def edge(visible=False):
     try:
@@ -36,7 +42,7 @@ def edge(visible=False):
             context = pw.chromium.launch_persistent_context(
                 str(profile), channel="msedge", headless=not visible,
                 viewport={"width": 1440, "height": 1000},
-                args=["--no-default-browser-check"],
+                args=edge_args(),
             )
         except Error as exc:
             raise RuntimeError("EDGE_START_FAILED 请检查 Edge 安装及独立配置目录是否被占用") from exc
