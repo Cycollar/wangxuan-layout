@@ -5,7 +5,7 @@ import re
 
 from extract_docx import FIGURE_LABEL
 from xiumi_layout import auto_pairs, profile
-from xiumi_plan import brief, make_plan
+from xiumi_plan import PlanError, brief, check_components, make_plan
 
 CREDIT = re.compile(r"(文字|文案|摄影|图片|图文|撰稿|编辑|排版|审核|责编|终审|来源)\s*[|｜:：]\s*([^|｜:：\n]{0,40})")
 NUMBERED = re.compile(r"(?:\d{1,2}(?:[、.．]|\s+)|[一二三四五六七八九十]+、)\s*\D")
@@ -110,22 +110,24 @@ def reading(parts, rows):
 
 def propose(parts, inventory, outline, *, body, replace, heading=None, intro=None, closing=None,
             frame=None, flow=None, pairs=False, breaks=(), heading_size=None, line_height=None,
-            caption_color=None, skip=None, photo_tags=None, split=True):
+            caption_color=None, skip=None, photo_tags=None, split=True, image_group=None, validate=False):
     """Build a local plan, without staging, uploading, changing the canvas or choosing an account."""
     if not parts or not inventory:
         raise ValueError("请先读稿并确认模板组件")
-    if frame is not None and flow is not None:
-        raise ValueError("同一正文组只能选择一种框内排法")
+    if sum(value is not None for value in (frame, flow, image_group)) > 1:
+        raise PlanError("BODY_MODE", "同一正文组只能选择一种排法", group=body)
     heads, caps, breaks = list(outline["headings"]), list(outline["captions"]), list(breaks)
     if heads and heading is None:
-        raise ValueError("已识别小标题，请指定模板标题组或更正分节")
+        raise PlanError("HEADING_REQUIRED", "请指定模板标题组或更正分节", refs=heads)
     if not heads and (intro is not None or heading is not None or heading_size is not None):
         raise ValueError("没有分节标题时请用 breaks 标记起段，或手动指定小标题编号")
     ending, end_group = closing if closing is not None else (len(parts)+1, None)
-    template_ids = [body] + [g for g in (intro, heading, end_group) if g is not None]
+    template_ids = [body] + [g for g in (intro, heading, end_group, image_group) if g is not None]
     if (any(type(g) is not int or not 0 <= g < len(inventory["groups"]) for g in template_ids)
             or closing is not None and end_group is None):
-        raise ValueError("请核对画布上的正文、标题、导语和结语组号")
+        raise PlanError("GROUP_RANGE", "请核对画布上的正文、图片、标题、导语和结语组号",
+                        group=next((g for g in template_ids if type(g) is int and
+                                   not 0 <= g < len(inventory["groups"])), None))
     titles = [] if outline["title"] is None else [outline["title"]]
     text_ids = [*heads, *caps, *titles, *outline["credits"]]
     special = [*text_ids, *breaks, *(skip or {})]
@@ -135,12 +137,16 @@ def propose(parts, inventory, outline, *, body, replace, heading=None, intro=Non
             or len(set(special)) != len(special) or heads != sorted(heads)
             or any("file" in parts[i-1] for i in text_ids)
             or heads and heads[-1] >= ending):
-        raise ValueError("请核对标题、分段、图注、署名和结语的原稿编号，不能重复、乱序或越界")
+        conflicts = [i for i in special if type(i) is int and
+                     (not 1 <= i <= len(parts) or special.count(i) > 1 or
+                      i in text_ids and "file" in parts[i-1])]
+        raise PlanError("SOURCE_CONFLICT", "请核对标题、分段、图注、署名和结语编号",
+                        refs=conflicts or heads)
     selected = dict(skip or {})
     selected.update(dict.fromkeys(titles, "标题栏"))
     selected.update(dict.fromkeys(outline["credits"], "落款"))
     if any(i < 2 or "file" not in parts[i-2] or i-1 in selected for i in caps):
-        raise ValueError("图注必须紧跟已保留的对应照片，请核实多图共用关系")
+        raise PlanError("CAPTION_ORDER", "图注必须紧跟已保留的对应照片，请核实多图共用关系", refs=caps)
     if pairs == "auto":
         refs = auto_pairs(parts, outline, breaks, selected, photo_tags or {})
         if not frame or len(frame) != 3:
@@ -150,13 +156,14 @@ def propose(parts, inventory, outline, *, body, replace, heading=None, intro=Non
             raise ValueError("场景标注仅用于 pairs='auto'")
         refs = outline["pairs"] if pairs is True else [] if pairs is False else pairs
     if refs and (not frame or len(frame) != 3):
-        raise ValueError("并排照片需要确认双栏原型")
+        raise PlanError("PAIR_REQUIRED", "请确认双栏原型或保留单图", group=body)
     paired = {}
     for left, right in refs:
         if (type(left) is not int or type(right) is not int or not 1 <= left < right <= len(parts)
                 or right != left + 1 or any("file" not in parts[i-1] or i in selected or i in paired
                                              for i in (left, right)) or right in breaks):
-            raise ValueError("双图必须是原稿同一组中相邻、不重复的照片")
+            raise PlanError("PAIR_ORDER", "双图必须是原稿同一组中相邻、不重复的照片",
+                            group=body, refs=[left, right])
         paired[left], paired[right] = (left, right), None
 
     groups, pending = [], []
@@ -165,7 +172,7 @@ def propose(parts, inventory, outline, *, body, replace, heading=None, intro=Non
         g = inventory["groups"][heading]
         decorated = g.get("candidates", {}).get("headingCandidate")
         if not decorated and ([s["kind"] for s in g["slots"]] != ["text"] or heading_size is not None):
-            raise ValueError("小标题需要单文字组或已核对的左右装饰组")
+            raise PlanError("HEADING_SHAPE", "小标题需要单文字组或左右装饰组", group=heading, refs=heads)
     current = intro if intro is not None else body
 
     def flush():
@@ -174,7 +181,8 @@ def propose(parts, inventory, outline, *, body, replace, heading=None, intro=Non
         items = list(pending)
         if current != body or frame is None and flow is None:
             if any(isinstance(i, tuple) or "file" in parts[i-1] for i in items):
-                raise ValueError("含图的正文请指定框内原型，导语或结语含图时改用普通编号计划")
+                raise PlanError("IMAGE_PROTOTYPE", "含图请指定框内原型或另选单图组",
+                                group=current, refs=items)
             if len(items) > 1:
                 items = [items]
         groups.append((current, items))
@@ -188,6 +196,9 @@ def propose(parts, inventory, outline, *, body, replace, heading=None, intro=Non
             current = end_group if i >= ending else body
         if i in heads:
             groups.append((heading, [None, i, None] if decorated else [i]))
+        elif image_group is not None and "file" in parts[i-1]:
+            flush()
+            groups.append((image_group, [i]))
         elif paired.get(i, i) is not None:
             pending.append(paired.get(i, i))
     flush()
@@ -213,5 +224,7 @@ def propose(parts, inventory, outline, *, body, replace, heading=None, intro=Non
         raise ValueError("split 请用布尔值或编号到断点的映射")
     if cuts:
         result["splits"] = cuts
-    make_plan(parts, **result)  # Retain the ordinary ordering and full coverage checks.
+    plan = make_plan(parts, **result)
+    if validate:
+        check_components(plan, inventory, groups)
     return result

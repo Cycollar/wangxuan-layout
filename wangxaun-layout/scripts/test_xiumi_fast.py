@@ -6,15 +6,16 @@ from pathlib import Path
 import tempfile
 from time import monotonic
 import unittest
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
 from xiumi_controls import CARDS, IMAGE_KEY, REFERENCE, card_identity
-from xiumi_fast import FastLayout
+from xiumi_fast import FastLayout, changed_paths, difference_kind
 from xiumi_plan import bind_images, brief, from_word, make_plan
-from xiumi_reader import phone_widths
+from xiumi_reader import capture_albums, phone_widths
 
 
 DRAFT = "#/paper/for/123/cube/0"
@@ -123,6 +124,24 @@ for(let i=0;i<23;i++){
 
 
 class PlanTests(unittest.TestCase):
+    def test_reopen_allowlist_is_path_and_type_specific(self):
+        url = "https://img.xiumi.us/xmi/ua/id.jpg"
+        def kinds(a,b):
+            return [difference_kind(path,a,b) for path in changed_paths(a,b)]
+        def attr(value):
+            return {"items":[{"_comp":{"$$tnEditingAttr":value}}]}
+        absent = {"items":[{"_comp":{}}]}
+        selected = attr({"selected":True})
+        self.assertEqual(kinds(absent,selected), ["selection"])
+        self.assertEqual(kinds(selected,attr({"selected":False})), ["selection"])
+        for changed in [attr({"selected":1}), attr({"selected":True,"locked":True}),
+                        attr({"selected":"true"}), attr({"other":True})]:
+            self.assertIn("other", kinds(absent,changed))
+        self.assertEqual(kinds({"cover":url},{"cover":url[6:]}), ["imageProtocol"])
+        for changed in [url[6:]+"?crop",url[6:].replace("/id","/other"),url.replace("https","http")]:
+            self.assertEqual(kinds({"cover":url},{"cover":changed}), ["other"])
+        self.assertEqual(kinds({"desc":url},{"desc":url[6:]}), ["other"])
+
     def test_photo_brief_uses_display_orientation(self):
         with tempfile.TemporaryDirectory() as tmp:
             photo = Path(tmp) / "照片.jpg"
@@ -310,6 +329,137 @@ class FastTests(unittest.TestCase):
         self.assertIsNone(self.fast.session)
         self.assertEqual(self.fast.page.locator(".modal").count(), 1)
 
+    def test_receipt_ignores_only_previously_seen_work(self):
+        f = self.fast
+        f.context.add_init_script("""if (location.hash==='#/studio/papers')
+          addEventListener('DOMContentLoaded',()=>document.body.innerHTML=
+            '<div class="show-item"><a href="https://xiumi.us/studio/v5#/paper/for/122">编辑</a></div>');
+          addEventListener('hashchange',()=>{
+            if(location.hash==='#/studio/papers'){
+              const old=document.querySelector('.show-item').cloneNode(true);
+              old.querySelector('a').href='https://xiumi.us/studio/v5#/paper/for/122';
+              document.body.prepend(old);
+            }
+          })""")
+        self.assertEqual(self.receipt()["draft"],DRAFT)
+        self.assertEqual(f.shop.existing,{"https://xiumi.us/studio/v5#/paper/for/122/cube/0"})
+        self.assertEqual(f.shop.page.locator(".show-item").count(),2)
+        self.assertEqual(f.page.evaluate("localStorage.creates"),"1")
+
+    def test_missing_receipt_finds_candidate_read_only_and_restart_never_recreates(self):
+        f = self.fast
+        f.context.add_init_script("""if(location.hash==='#/studio/papers' && localStorage.creates)
+          addEventListener('DOMContentLoaded',()=>{
+            const d=new Date();
+            const time=d.getFullYear()+'年'+(d.getMonth()+1)+'月'+d.getDate()+'日 '+
+              d.getHours()+':'+String(d.getMinutes()).padStart(2,'0');
+            document.body.innerHTML='<div class="show-item"><div class="title">模板1</div>'+
+              '<div class="time">'+time+'</div><a href="https://xiumi.us/studio/v5#/paper/for/123">编辑</a></div>';
+          })""")
+        f.labels()
+        f.sheet({"用途":"活动回顾"})
+        f.pick(2)
+        f.page.evaluate("()=>{window.createDraft=()=>localStorage.creates=Number(localStorage.creates||0)+1}")
+        self.assertIsNone(f.page.evaluate("localStorage.creates"))
+        with patch("xiumi_templates.CREATE_WAIT",0), self.assertRaisesRegex(RuntimeError,"DRAFT_REVIEW_REQUIRED"):
+            f.create(reviewed=True)
+        self.assertIsNone(f.session)
+        self.assertEqual(f.shop.created_pages(),[])
+        resumed = FastLayout(f.context,f.log)
+        resumed.labels()
+        self.assertTrue(resumed.shop.find_created().endswith(DRAFT))
+        with self.assertRaisesRegex(RuntimeError,"CREATE_ATTEMPTED"):
+            resumed.shop.create("另存给自己")
+        self.assertEqual(f.page.evaluate("localStorage.creates"),"1")
+
+    def prepared(self):
+        f = self.fast
+        f.open(DRAFT)
+        f.source([{"text":"原文。"}])
+        f.stage([(1,[1])],(0,2))
+        f.compose(checked=True)
+        f.insert_footer("官微")
+        f.metadata("标题","摘要")
+        return f
+
+    def test_save_checks_latest_body_even_after_prior_audit(self):
+        f = self.prepared()
+        self.assertFalse(f.audit()["issues"])
+        f.editor.run("items[0].txt1.text='<p>误改</p>';render()")
+        with self.assertRaisesRegex(RuntimeError,"AUDIT_FAILED"):
+            f.save(checked=True)
+        self.assertIsNone(f.editor.run("return localStorage.clicks"))
+        self.assertFalse((f.cache/"save-attempt.json").exists())
+
+    def test_reopen_card_selection_cover_and_resume(self):
+        f = self.prepared()
+        f.editor.run("""data.cover='https://img.xiumi.us/xmi/ua/test.png';
+          items.at(-1)._comp.$$tnEditingAttr={selected:true};
+          el('.save').addEventListener('click',()=>{
+            const copy=JSON.parse(localStorage.items);
+            delete copy.at(-1)._comp.$$tnEditingAttr;
+            localStorage.items=JSON.stringify(copy);
+            localStorage.cover=data.cover.slice(6);
+          })""")
+        result = f.save(checked=True)
+        self.assertEqual(result["kinds"],{"imageProtocol":1,"selection":1})
+        self.assertFalse(result["identical"])
+        self.assertTrue(result["reviewable"])
+        resumed = FastLayout(f.context,f.log)
+        self.assertIn("resume",resumed.open(DRAFT))
+        self.assertEqual(resumed.recheck_save(),result)
+        with self.assertRaises(RuntimeError):
+            resumed.preview(reviewed_differences=True)
+        self.assertFalse(resumed.audit(reopened=True)["issues"])
+        self.assertEqual(len(resumed.preview(reviewed_differences=True)),2)
+        with self.assertRaisesRegex(RuntimeError,"SAVE_ATTEMPTED"):
+            resumed.save(checked=True)
+        self.assertEqual(f.editor.run("return localStorage.clicks"),"1")
+
+    def test_save_timeout_recovers_without_second_click(self):
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        f = self.prepared()
+        with patch.object(f.editor.page, "get_by_text",side_effect=BrowserTimeout("no toast")):
+            result = f.save(checked=True)
+        self.assertFalse(result["receipt"])
+        self.assertTrue(result["identical"])
+        self.assertEqual(f.recheck_save(),result)
+        self.assertFalse(f.audit(reopened=True)["issues"])
+        self.assertEqual(f.editor.run("return localStorage.clicks"),"1")
+
+    def test_verified_revision_needs_a_real_change_and_fresh_baseline(self):
+        f = self.prepared()
+        f.save(checked=True)
+        with self.assertRaisesRegex(RuntimeError,"REOPEN_AUDIT_REQUIRED"):
+            f.begin_revision(checked=True)
+        self.assertFalse(f.audit(reopened=True)["issues"])
+        with self.assertRaisesRegex(RuntimeError,"REVISION_UNCONFIRMED"):
+            f.begin_revision(checked=False)
+        f.begin_revision(checked=True)
+        with self.assertRaisesRegex(RuntimeError,"UNCHANGED_DRAFT"):
+            f.save(checked=True)
+        self.assertEqual(f.editor.run("return localStorage.clicks"),"1")
+        f.editor.run("items[0]._comp.style={marginTop:'12px'};render()")
+        self.assertTrue(f.save(checked=True)["identical"])
+        self.assertFalse(f.audit(reopened=True)["issues"])
+        self.assertEqual(f.editor.run("return localStorage.clicks"),"2")
+        f.editor.run("localStorage.title='其他人刚刚编辑'")
+        with self.assertRaisesRegex(RuntimeError,"STALE_DRAFT"):
+            f.begin_revision(checked=True)
+        self.assertTrue((f.cache/"save-attempt.json").exists())
+        self.assertEqual(f.editor.run("return localStorage.clicks"),"2")
+
+    def test_diagnostics_log_numbers_without_content(self):
+        f = self.fast
+        f.open(DRAFT)
+        f.source([{"text":"不应出现在日志中的测试段落。"}])
+        with self.assertRaisesRegex(ValueError,"SLOT_MISMATCH"):
+            f.stage([(0,[1])],(0,2))
+        raw = f.log.read_text(encoding="utf-8")
+        self.assertNotIn("不应出现在日志",raw)
+        failure = json.loads(raw.splitlines()[-1])
+        self.assertEqual((failure["code"],failure["group"],failure["refs"]),("SLOT_MISMATCH",0,[1]))
+
     def end_to_end(self, account):
         f = self.fast
         start = monotonic()
@@ -428,6 +578,82 @@ class FastTests(unittest.TestCase):
         f.rollback()
         self.assertEqual(before, f.editor.state())
 
+    def test_editor_spacing_caption_size_and_reopen(self):
+        f = self.fast
+        f.open(DRAFT)
+        f.editor.run("""items[0].col1.items[0].txt1.text=
+          '<p style="font-size:18px;color:#222;">示例正文。</p>';
+          items[0].col1.style={backgroundColor:'#fff',border:'1px solid navy'};
+          items[1].txt1.text='<p>小标题</p>';render()""")
+        f.scan()
+        heading = "01 活动现场"
+        f.source([{"text":"学院近日开展交流活动。"},
+                  {"text":heading,"runs":[{"text":heading,"bold":True}]},
+                  {"text":"老师演示。"},{"file":self.photos[0]},
+                  {"text":"图1 现场", "captionSource":"word_style"},
+                  {"text":"现场交流。"},{"text":"下一步，学院将持续开展交流。"}])
+        p = f.arrange(replace=(0,2))
+        self.assertEqual(p["rhythm"]["bodyPx"],18)
+        f.stage(**p,upload=True)
+        f.collect(verified_batch=True)
+        f.compose(checked=True)
+        intro, title, body = f.editor.state(snapshot=True)["items"]
+        self.assertEqual(title["_comp"]["style"]["marginTop"],"24px")
+        self.assertEqual(body["_comp"]["style"]["marginTop"],"12px")
+        self.assertEqual(body["_comp"]["style"]["marginBottom"],"12px")
+        self.assertEqual([x["_comp"]["style"]["marginTop"] for x in body["col1"]["items"]],
+                         ["0px","14px","4px","16px","18px"])
+        self.assertEqual(f.page.locator("#layer p").nth(3).evaluate("p=>getComputedStyle(p).fontSize"),"16.2px")
+        self.assertFalse(f.audit()["issues"])
+        f.insert_footer("追光者")
+        f.metadata("活动交流","摘要")
+        self.assertTrue(f.save(checked=True)["identical"])
+        self.assertFalse(f.audit(reopened=True)["issues"])
+        self.assertEqual(f.session.check.state(snapshot=True)["items"][:3],[intro,title,body])
+
+    def test_plain_text_spacing_and_no_negative_offset_rewrite(self):
+        f = self.fast
+        f.open(DRAFT)
+        f.editor.run("""items[0]=text('<p>文章模板正文。</p>');items[0]._comp.style={marginTop:'-3px'};
+          items[1]=text('<p>小标题</p>');render()""")
+        f.scan()
+        f.source([{"text":"01 对话","runs":[{"text":"01 对话","bold":True}]},
+                  {"text":"问：何时开始？"},{"text":"答：今天。"},
+                  {"text":"问：在哪里？"},{"text":"答：校园里。"}],genre="人物采访")
+        f.stage(**f.arrange(replace=(0,2)))
+        f.compose(checked=True)
+        self.assertEqual(f.editor.state(snapshot=True)["items"][-1]["_comp"]["style"]["marginTop"],"-3px")
+        self.assertEqual(f.page.locator("#layer p").evaluate_all("ps=>ps.map(p=>p.style.marginTop)"),
+                         ["0px","0px","6px","18px","6px"])
+        self.assertFalse(f.audit()["issues"])
+
+    def test_repeated_native_photos_must_match_styles_and_have_no_links(self):
+        f = self.fast
+        f.open(DRAFT)
+        f.editor.run("""const box=items[0], [t,p]=box.col1.items;
+          box._comp.tplId="paper-cp:layout/row1-r1c1";
+          box.col1.style={border:'1px solid red'};
+          t._comp.tplId="paper-cp:header/1-txt-normal";
+          p._comp.tplId="paper-cp:image/img-autowidth";
+          const copy=structuredClone(p);copy.img1.src=url('other');copy._comp._$uuid=crypto.randomUUID();
+          box.col1.items.push(copy);render()""")
+        f.scan()
+        f.source([{"text":"喜报。"}, *[{"file":p} for p in self.photos]])
+        p = f.arrange(replace=(0,1))
+        self.assertEqual(p["frames"],{0:(0,1)})
+        self.assertEqual(p["groups"],[(0,[1,2,3])])
+        f.stage(**p,upload=True)
+        f.collect(verified_batch=True)
+        f.compose(checked=True)
+        self.assertFalse(f.audit()["issues"])
+        self.assertEqual(len(f.editor.state(snapshot=True)["items"][0]["col1"]["items"]),3)
+        f.rollback()
+        for change in ("p.style={borderRadius:'20px'}", "delete p.style;p.href='https://example.invalid/'"):
+            f.editor.run("const p=items[0].col1.items[2].img1;"+change)
+            f.scan()
+            with self.assertRaisesRegex(ValueError,"AMBIGUOUS_IMAGE"):
+                f.arrange(replace=(0,1))
+
     def test_native_pairs_order_and_heading(self):
         f = self.fast
         f.context.add_init_script("""if(location.hostname==='xiumi.us' && !localStorage.items){
@@ -445,6 +671,16 @@ class FastTests(unittest.TestCase):
         heading, frame = f.open(DRAFT)["components"]
         self.assertTrue(heading["headingCandidate"])
         self.assertEqual(frame["frameCandidates"], {"text":[2],"image":[0],"pair":[1]})
+        wide = "01 走进实验室一起探索光学和电子信息的世界"
+        f.source([{"text":wide,"runs":[{"text":wide,"bold":True}]},{"text":"正文。"}])
+        p = f.arrange(replace=(0,2))
+        self.assertTrue(f.design["story"]["wideHeading"])
+        f.stage(**p)
+        f.compose(checked=True)
+        row = f.editor.state(snapshot=True)["items"][0]["col1"]["items"][0]
+        self.assertEqual([row[k]["style"]["width"] for k in ("col1","col2","col3")],["4%","92%","4%"])
+        self.assertFalse(f.audit()["issues"])
+        f.rollback()
         f.source([{"text":"小标题"},{"text":"正文"}, *[{"file":p} for p in self.photos],
                   {"text":"合影"},{"text":"图后正文"}])
         self.assertEqual(f.arrange(replace=(0,2), outline=dict(f.outline, headings=[1]),
@@ -527,6 +763,241 @@ class FastTests(unittest.TestCase):
         self.assertFalse(f.audit(reopened=True)["issues"])
         self.assertEqual(f.editor.run("return localStorage.clicks"), "1")
 
+    def mcp_fixture(self):
+        from test_xiumi_mcp import ORIGINAL, saved
+        f = self.fast
+        f.context.add_init_script("""if (location.hostname==='xiumi.us') {
+          if (!localStorage.items) localStorage.items=JSON.stringify([
+            {_comp:{_$uuid:'first'},txt1:{text:'<p>""" + ORIGINAL + """</p>'}},
+            {_comp:{_$uuid:'end'},txt1:{text:'<p>终审：</p>'}},
+            {_comp:{_$uuid:'card'},img1:{src:'https://img.invalid/official.png'}}]);
+          if(location.hash==='#/studio/papers') addEventListener('DOMContentLoaded',()=>{
+            document.body.insertAdjacentHTML('afterbegin','<div class="user-info-toggle">'+
+              '<span class="nickname" ng-bind="status.auth.userInfo.nickname">测试学院</span></div>');
+          });
+        }""")
+        f.open(DRAFT)
+        api = Mock(account="测试学院")
+        api.read.return_value = saved()
+        return f, api
+
+    def test_mcp_preflight_guard_recovery_and_receipt(self):
+        from test_xiumi_mcp import CHANGED, DRY, ORIGINAL, saved
+        f, api = self.mcp_fixture()
+        start = f.editor.state()
+        report = f.mcp_check(api)
+        self.assertEqual((report["matched"],report["native_extra"],report["footer"]), (1,2,2))
+        self.assertEqual(report["simple"], ["body_1"])
+        with self.assertRaisesRegex(RuntimeError, "MCP_BASELINE"):
+            f.mcp_check(api, reopened=True)
+        request = f.mcp_preflight(api, {"body_1":CHANGED})
+        self.assertIs(request["dry_run"], True)
+        with self.assertRaisesRegex(RuntimeError, "MCP_REVIEW"):
+            f.mcp_submission(api, DRY, checked=False)
+        marker = f.cache/"mcp-pending.json"
+        self.assertFalse(marker.exists())
+        api.read.return_value = saved(stamp="v2")
+        with self.assertRaisesRegex(RuntimeError, "MCP_STALE"):
+            f.mcp_submission(api, DRY, checked=True)
+        self.assertFalse(marker.exists())
+        api.read.return_value = saved()
+        request = f.mcp_preflight(api, {"body_1":CHANGED})
+        update = f.mcp_submission(api, DRY, checked=True)
+        self.assertIs(update["dry_run"], False)
+        self.assertEqual(update["material"], request["material"])
+        self.assertEqual(f.editor.state(), start)
+        self.assertTrue(marker.exists())
+        self.assertIsNone(f.session.baseline)
+        with self.assertRaisesRegex(RuntimeError, "MCP_REVIEW"):
+            f.mcp_submission(api, DRY, checked=True)
+        with self.assertRaisesRegex(RuntimeError, "MCP_BASELINE"):
+            f.mcp_preflight(api, {"body_1":CHANGED})
+        with self.assertRaisesRegex(RuntimeError, "MCP_PENDING"):
+            FastLayout(f.context, f.log).labels()
+        self.assertFalse(f.mcp_verify(api)["verified"])
+        # Simulate an external server commit. Only the independently reloaded page sees it.
+        f.editor.run("""const rows=JSON.parse(localStorage.items);
+          rows[0].txt1.text='<p>""" + CHANGED + """</p>';localStorage.items=JSON.stringify(rows);""")
+        self.assertEqual(f.editor.state(),start)
+        api.read.return_value = saved(CHANGED,"v2")
+        restarted = FastLayout(f.context, f.log)
+        self.assertIn("resume", restarted.open(DRAFT))
+        self.assertFalse(restarted.mcp_verify(api, ["body_2"])["verified"])
+        self.assertTrue(marker.exists())
+        self.assertFalse(restarted.mcp_verify(api)["verified"])
+        with self.assertRaisesRegex(RuntimeError,"MCP_PENDING"):
+            restarted.mcp_unsent(api, confirmed=True)
+        result = restarted.mcp_verify(api, ["body_1"])
+        self.assertTrue(result["verified"],result)
+        self.assertTrue(result["receipt"])
+        self.assertFalse(marker.exists())
+        with self.assertRaisesRegex(RuntimeError,"MCP_NO_RECORD"):
+            restarted.mcp_verify(api)
+        self.assertIsNone(f.editor.run("return localStorage.clicks"))
+        for sensitive in (ORIGINAL, CHANGED, "img.invalid", "测试学院"):
+            self.assertNotIn(sensitive, f.log.read_text(encoding="utf-8"))
+
+    def test_abandoned_payload_requires_explicit_unsent_and_unchanged_server(self):
+        from test_xiumi_mcp import CHANGED, DRY, saved
+        f, api = self.mcp_fixture()
+        f.mcp_preflight(api, {"body_1":CHANGED})
+        f.mcp_submission(api, DRY, checked=True)
+        with self.assertRaisesRegex(RuntimeError,"MCP_PENDING"):
+            f.mcp_unsent(api, confirmed=False)
+        api.read.return_value = saved(stamp="v2")
+        with self.assertRaisesRegex(RuntimeError,"MCP_STALE"):
+            f.mcp_unsent(api, confirmed=True)
+        self.assertTrue((f.cache/"mcp-pending.json").exists())
+        api.read.return_value = saved()
+        self.assertFalse(f.mcp_unsent(api, confirmed=True)["submitted"])
+        self.assertFalse((f.cache/"mcp-pending.json").exists())
+        self.assertIsNone(f.session.baseline)
+        self.assertIsNone(f.editor.run("return localStorage.clicks"))
+
+    def test_receipt_survives_reload_error_and_rejects_unsent(self):
+        from test_xiumi_mcp import CHANGED, DRY, saved
+        f, api = self.mcp_fixture()
+        f.mcp_preflight(api, {"body_1":CHANGED})
+        f.mcp_submission(api, DRY, checked=True)
+        with patch.object(f.session.check, "navigate", side_effect=RuntimeError("offline")):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                f.mcp_verify(api, ["body_1"])
+        with self.assertRaisesRegex(RuntimeError, "MCP_PENDING"):
+            f.mcp_unsent(api, confirmed=True)
+        f.editor.run("""const rows=JSON.parse(localStorage.items);
+          rows[0].txt1.text='<p>""" + CHANGED + """</p>';localStorage.items=JSON.stringify(rows);""")
+        api.read.return_value = saved(CHANGED,"v2")
+        restarted = FastLayout(f.context, f.log)
+        restarted.open(DRAFT)
+        result = restarted.mcp_verify(api)
+        self.assertTrue(result["receipt"] and result["verified"], result)
+        self.assertIsNone(f.editor.run("return localStorage.clicks"))
+
+    def test_mcp_detects_style_link_and_card_drift(self):
+        from test_xiumi_mcp import CHANGED, DRY
+        import xiumi_mcp as mcp
+        f, api = self.mcp_fixture()
+        f.mcp_preflight(api, {"body_1": CHANGED})
+        f.editor.run("""const rows=JSON.parse(localStorage.items);
+          rows.at(-1).img1.src='https://img.invalid/chaser.png';localStorage.items=JSON.stringify(rows);""")
+        with self.assertRaisesRegex(RuntimeError,"MCP_STALE"):
+            f.mcp_submission(api, DRY, checked=True)
+        self.assertFalse((f.cache/"mcp-pending.json").exists())
+        before = mcp.native(f.editor)
+        f.editor.run("items[0].txt1.text=items[0].txt1.text.replace('<p>','<p style=\"color:red\">')")
+        style = mcp.native(f.editor)
+        self.assertEqual(style["slots"],before["slots"])
+        self.assertNotEqual(style["structure"],before["structure"])
+        f.editor.run("items[0]._comp.link={url:'https://example.org'}")
+        self.assertFalse(mcp.native(f.editor)["slots"][0]["plain"])
+        f.editor.run("items[0].txt1.text='<p><b>加粗</b>范围</p>'")
+        strong = mcp.native(f.editor)
+        self.assertTrue(strong["slots"][0]["bold"])
+        f.editor.run("items[0].txt1.text='<p><b>加粗范</b>围</p>'")
+        moved = mcp.native(f.editor)
+        self.assertEqual(moved["slots"],strong["slots"])
+        self.assertNotEqual(moved["structure"],strong["structure"])
+        with self.assertRaisesRegex(RuntimeError, "MCP_STALE"):
+            f.mcp_check(api)
+        with self.assertRaisesRegex(RuntimeError, "EDGE_ACCOUNT"):
+            mcp.verify_edge(f.context, "其他学院")
+
+    def test_saved_board_checks_identity_and_closes_readonly_tab(self):
+        from test_xiumi_mcp import DETAIL, saved
+        import xiumi_mcp as mcp
+        f = self.fast
+        api = Mock(account="测试学院")
+        api.read.return_value = saved()
+        api._read.return_value = DETAIL
+        with self.assertRaisesRegex(ValueError,"MCP_LABELS"):
+            mcp.inspect_saved(api, f.context, 123, f.cache, headings=["no_such_slot"])
+        with self.assertRaisesRegex(RuntimeError,"MCP_PREVIEW_IDENTITY"):
+            mcp.inspect_saved(api, f.context, 123, f.cache)
+        self.assertFalse(f.context.pages)
+        f.context.add_init_script("""addEventListener('DOMContentLoaded',()=>{
+          document.querySelector('.tn-board-body')?.insertAdjacentHTML('beforebegin',
+            '<div class="tn-board-head">初稿</div>');
+          const e=document.querySelector('.tn-show-cube');if(e)e.innerHTML='<p>已保存预览</p>';
+        })""")
+        result = mcp.inspect_saved(api, f.context, 123, f.cache, widths=[320,375])
+        self.assertEqual([r["width"] for r in result["widths"]], [320,375])
+        self.assertTrue(result["shots"][0].is_file())
+        self.assertNotIn("初稿", (result["path"]/"widths.json").read_text(encoding="utf8"))
+        self.assertFalse(f.context.pages)
+        api.read.side_effect = [saved(), saved(stamp="v2")]
+        with self.assertRaisesRegex(RuntimeError, "MCP_STALE"):
+            mcp.inspect_saved(api,f.context,123,f.cache,full=False)
+        self.assertFalse(f.context.pages)
+
+    def test_reader_discards_images_taken_before_a_late_reflow(self):
+        from xiumi_reader import capture_phone
+        f = self.fast
+        f.open(DRAFT)
+        f.page.locator(".preview").click()
+        frame = f.page.locator("iframe").element_handle().content_frame()
+        frame.locator(".on-screen").wait_for()
+        frame.locator(".on-screen").evaluate("""e=>{
+          e.innerHTML='<p>首屏</p><div class="tn-group-usage-horizontal" style="height:20px"></div>';
+          scrollTo(0,30);
+        }""")
+        seen = []
+        def capture(editor, host, path):
+            capture_phone(editor, host, path)
+            seen.append((path.name, frame.evaluate("document.scrollingElement.scrollHeight")))
+            if len(seen)==1:
+                frame.locator(".tn-group-usage-horizontal").evaluate("""panel=>{
+                  panel.style.height='740px';panel.style.background='rgb(0, 128, 128)';
+                  panel.innerHTML='<img src="https://img.invalid/raw.png">';
+                }""")
+        with patch("xiumi_reader.capture_phone",side_effect=capture):
+            paths = f.editor.preview_shots(f.cache)
+        self.assertEqual(sum(name=="phone-000.png" for name,total in seen),2)
+        self.assertGreater(seen[-1][1],seen[0][1])
+        self.assertEqual([name for name,total in seen[-len(paths):]], [p.name for p in paths])
+        self.assertEqual(len({total for name,total in seen[-len(paths):]}),1)
+        with Image.open(paths[0]) as first:
+            self.assertEqual(first.convert("RGB").getpixel((170,200)),(0,128,128))
+        self.assertEqual(frame.evaluate("scrollY"),30)
+
+    def test_phone_styled_heading_collision_and_horizontal_album(self):
+        f = self.fast
+        f.open(DRAFT)
+        f.page.locator(".preview").click()
+        frame = f.page.locator("iframe").element_handle().content_frame()
+        frame.locator(".on-screen").wait_for()
+        frame.locator(".on-screen").evaluate("""e=>{
+          e.innerHTML='<style>body,p{margin:0}p{font:24px/12px monospace;word-break:break-all}'+
+            'img{width:180px;height:120px;flex:none}section{display:flex;align-items:center}</style>'+
+            '<section><p style="width:60px">01</p><p style="font-weight:700;width:10.2ch"><strong><span>ABCDEFGHIJK</span></strong></p></section>'+
+            '<p style="line-height:36px"><strong><span>ABC</span></strong>DEFGHIJK</p>'+
+            '<div style="width:220px;margin:20px;overflow:hidden">'+
+            '<section class="tn-group-usage-horizontal" style="width:180px;overflow-x:auto">'+
+            '<img src="https://img.invalid/raw.png">'.repeat(4)+'</section></div>';
+          document.querySelector('.tn-group-usage-horizontal').scrollLeft=180;
+        }""")
+        frame.wait_for_function("[...document.images].every(img=>img.naturalWidth)")
+        coords = "[innerWidth,scrollY,document.querySelector('.tn-group-usage-horizontal').scrollLeft]"
+        initial = frame.evaluate(coords)
+        report = phone_widths(f.editor,["ABCDEFGHIJK","ABCDEFGHIJK"],[320],evidence=f.cache)[0]
+        self.assertEqual(report["lines"],[2,1])
+        self.assertEqual(report["visual"]["albums"],1)
+        codes = [r["code"] for r in report["visual"]["notes"]]
+        self.assertEqual(codes.count("LINE_COLLISION"),1)
+        self.assertIn("HEADING_ORPHAN",codes)
+        self.assertFalse(set(codes)&{"PHOTO_CLIP","OUTSIDE","OVERLAP"},codes)
+        frame.locator("section strong span").evaluate("node=>node.textContent+='L'")
+        wrapped = phone_widths(f.editor, ["ABCDEFGHIJKL"], [320])[0]
+        self.assertEqual(wrapped["lines"], [2])
+        self.assertEqual([n["code"] for n in wrapped["visual"]["notes"]], ["LINE_COLLISION","HEADING_WRAP"])
+        row, = capture_albums(f.editor, f.cache)
+        self.assertTrue(row["last"])
+        self.assertEqual((row["total"], row["missed"], row["clipped"]), (4,[],[]))
+        self.assertTrue((f.cache/row["shot"]).is_file())
+        self.assertEqual(initial,frame.evaluate(coords))
+        frame.locator("img").last.evaluate("img=>img.style.height='56px'")
+        self.assertEqual(capture_albums(f.editor, f.cache)[0]["clipped"], [4])
+        self.assertEqual(initial,frame.evaluate(coords))
+
     def test_phone_visual_flags_and_clean_layout(self):
         f = self.fast
         f.open(DRAFT)
@@ -548,6 +1019,133 @@ class FastTests(unittest.TestCase):
         report = phone_widths(f.editor, [], [375], ["现场"])[0]
         self.assertFalse(report["check"], report)
         self.assertEqual(report["visual"]["count"], 4)
+
+    def test_active_reader_focus_orphans_crop_and_frame(self):
+        f = self.fast
+        f.open(DRAFT)
+        f.page.locator(".preview").click()
+        frame = f.page.locator("iframe").element_handle().content_frame()
+        frame.locator(".on-screen").wait_for()
+        frame.locator(".on-screen").evaluate("""e=>{
+          e.className='tn-show-cube tn-in-cell-state-active';
+          e.parentElement.classList.add('ready');
+          e.innerHTML='<style>body,p{margin:0}body{background:#fff}p{font:16px/24px monospace;word-break:break-all}</style>'+
+            '<div style="border:1px solid red;margin:6px"><p style="width:10.1ch">ABCDEFGHIJK</p>'+
+            '<p style="width:10.1ch">123456789012345678901</p>'+
+            '<img style="display:block;width:200px;height:80px;object-fit:cover" src="https://img.invalid/raw.png"></div>'+
+            '<p style="margin-top:90px;color:#eee;font-size:17px">图片说明</p>';
+          const h=document.createElement('div');h.className='tn-board-head';h.innerText='稿件标题';
+          h.style.height='140px';e.parentElement.before(h);scrollTo(0,14);
+        }""")
+        def ref(part,role,**data):
+            return dict(group=5,part=part,role=role,framed=True,**data)
+        refs=[ref(0,"heading",text="ABCDEFGHIJK"),ref(1,"body",text="123456789012345678901"),
+              ref(2,"image",url="https://img.invalid/raw.png"),ref(3,"caption",text="图片说明")]
+        initial = frame.evaluate("[innerWidth,scrollY]")
+        reports=phone_widths(f.editor,["ABCDEFGHIJK"],[320,375],["图片说明"],expected=refs,evidence=f.cache)
+        codes={n["code"]:n for n in reports[0]["visual"]["notes"]}
+        self.assertTrue({"HEADING_ORPHAN","BODY_ORPHAN","CAPTION_SIZE","CAPTION_CONTRAST",
+                         "FRAME_BREAK","PHOTO_CROP","SIDE_MARGIN"} <= codes.keys(), codes)
+        self.assertNotIn("LATE_START",codes)
+        self.assertEqual(codes["CAPTION_SIZE"]["part"],3)
+        self.assertEqual(codes["PHOTO_CROP"]["group"],5)
+        self.assertTrue((f.cache/codes["HEADING_ORPHAN"]["shot"]).exists())
+        self.assertLessEqual(len(list(f.cache.glob("focus-*"))),2)
+        self.assertNotIn("ABCDEFGHIJK",str(reports))
+        self.assertEqual(frame.evaluate("[innerWidth,scrollY]"),initial)
+        frame.evaluate("""()=>{
+          const img=document.querySelector('img');img.style.objectFit="fill";
+          img.parentElement.append(document.querySelector('p:last-child'));
+        }""")
+        report=phone_widths(f.editor,[],[320],expected=refs)[0]
+        codes=[n["code"] for n in report["visual"]["notes"]]
+        self.assertIn("PHOTO_STRETCH",codes)
+        self.assertNotIn("FRAME_BREAK",codes)
+
+    def test_phone_never_guesses_ambiguous_refs_or_skips_footer_overlaps(self):
+        f=self.fast
+        f.open(DRAFT)
+        f.page.locator(".preview").click()
+        frame=f.page.locator("iframe").element_handle().content_frame()
+        frame.locator(".on-screen").wait_for()
+        frame.locator(".on-screen").evaluate("""e=>{
+          e.innerHTML='<style>p{margin:0}</style><p>相同文字</p><p style="margin-top:70px">相同文字</p>'+
+            '<p>华中科技大学光学与电子信息学院</p><p style="margin-top:60px">终审：</p>'+
+            '<p style="margin-top:-12px">微信公众号：测试</p>'
+        }""")
+        report=phone_widths(f.editor,[],[375],expected=[dict(text="相同文字",group=0,part=1,role="body")])[0]
+        self.assertEqual(report["visual"]["missing"],1)
+        self.assertTrue(all("group" not in n for n in report["visual"]["notes"]))
+        report=phone_widths(f.editor,[],[375])[0]
+        codes=[n["code"] for n in report["visual"]["notes"]]
+        self.assertEqual(codes.count("LARGE_GAP"),1)
+        self.assertIn("OVERLAP",codes)
+
+    def test_targeted_repair_preserves_outside_and_undo(self):
+        f=self.fast
+        f.open(DRAFT)
+        f.source([{"text":"引言。"},{"text":"加粗","runs":[{"text":"加粗","bold":True}]},
+                  {"file":self.photos[0]}, {"text":"图片说明"}])
+        f.stage([(1,[1]),(0,[2,3,4])],(0,2),flow={0:(0,1)},captions=[4],upload=True)
+        f.collect(verified_batch=True)
+        f.compose(checked=True)
+        before=f.editor.state(snapshot=True)
+        changes=[{"group":1,"part":2,"style":{"gap":5,"caption_color":"#666666","caption_px":13}},
+                 {"group":1,"part":0,"style":{"wrap":"pretty","group_before":16}}]
+        pending=f.plan_repairs(changes)
+        self.assertEqual(pending["groups"],[1])
+        self.assertEqual(f.editor.state(snapshot=True),before)
+        with self.assertRaisesRegex(RuntimeError,"REPAIR_REVIEW"):
+            f.repair(checked=False)
+        self.assertEqual(f.repair(checked=True),pending)
+        current=f.editor.state(snapshot=True)
+        self.assertEqual(current["items"][0],before["items"][0])
+        body=current["items"][1]["col1"]["items"]
+        self.assertIn("<strong>加粗</strong>",body[0]["txt1"]["text"])
+        self.assertIn("13px",body[2]["txt1"]["text"])
+        self.assertEqual(body[2]["_comp"]["style"]["marginTop"],"5px")
+        self.assertEqual(body[1]["img1"],before["items"][1]["col1"]["items"][1]["img1"])
+        self.assertEqual(f.undo_repair()["restored"],1)
+        self.assertEqual(f.editor.state(snapshot=True),before)
+        f.rollback()
+
+    def test_repair_rejects_invalid_scope_stale_and_bad_postcheck(self):
+        f=self.prepared()
+        valid={"group":0,"part":0,"style":{"group_before":20}}
+        original=f.editor.state(snapshot=True)
+        for change in (dict(valid,group=1),dict(valid,group=2),dict(valid,part=5),
+                       dict(valid,style={"html":"abc"}),dict(valid,style={"gap":80}),
+                       dict(valid,style={"caption_px":12}),dict(valid,style={"natural":True})):
+            with self.assertRaises((ValueError,RuntimeError)):
+                f.plan_repairs([change])
+        f.plan_repairs([valid])
+        with patch.object(f,"audit",return_value={"issues":[{"code":"TEXT"}]}):
+            with self.assertRaisesRegex(RuntimeError,"REPAIR_VERIFY"):
+                f.repair(checked=True)
+        self.assertEqual(f.editor.state(snapshot=True),original)
+        f.plan_repairs([valid])
+        f.editor.run("data.title='修改标题'")
+        with self.assertRaisesRegex(RuntimeError,"STALE_DRAFT"):
+            f.repair(checked=True)
+        self.assertIsNone(f.editor.run("return localStorage.clicks"))
+
+    def test_repair_after_preview_then_verify_and_save(self):
+        f=self.prepared()
+        f.save(checked=True)
+        change=[{"group":0,"part":0,"style":{"group_after":12}}]
+        with self.assertRaisesRegex(RuntimeError,"REPAIR_BASELINE"):
+            f.plan_repairs(change)
+        f.audit(reopened=True)
+        f.preview()
+        f.begin_revision(checked=True)
+        f.plan_repairs(change)
+        f.repair(checked=True)
+        self.assertTrue(f.save(checked=True)["identical"])
+        self.assertFalse(f.audit(reopened=True)["issues"])
+        self.assertEqual(f.session.check.state(snapshot=True)["items"][0]["_comp"]["style"]["marginBottom"],"12px")
+        self.assertEqual(f.editor.run("return localStorage.clicks"),"2")
+        with self.assertRaisesRegex(RuntimeError,"REPAIR_STALE"):
+            f.undo_repair()
 
     def test_phone_widths_and_restore(self):
         f = self.fast
@@ -731,7 +1329,11 @@ class FastTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"EMPTY_PLAN"):
             f.stage([(1,[None])], (0,2), skip={1:"标题",2:"摘要",3:"署名"})
         # A failure in the very last group must leave even the first group untouched.
-        f.stage([(1,[1]),(1,[2]),(0,[3])], (0,2), flow={0:(1,0)})
+        with self.assertRaisesRegex(ValueError, "FLOW_SLOTS"):
+            f.stage([(1,[1]),(1,[2]),(0,[3])], (0,2), flow={0:(1,0)})
+        # Simulate damage after local preflight to exercise the independent JS guard.
+        f.stage([(1,[1]),(1,[2]),(0,[3])], (0,2), flow={0:(0,1)})
+        f.plan["blocks"][-1]["flow"] = (1,0)
         with self.assertRaisesRegex(RuntimeError, "FRAME_MISMATCH"):
             f.compose(checked=True)
         self.assertEqual(f.editor.state(), before)
@@ -752,9 +1354,9 @@ class FastTests(unittest.TestCase):
         f.open(DRAFT)
         f.source([{"text":"正文"}])
         before = f.editor.state()
-        f.stage([(0,[1])],(0,2),flow={0:(1,0)})
-        with self.assertRaisesRegex(RuntimeError,"FRAME_MISMATCH"):
-            f.compose(checked=True)
+        with self.assertRaisesRegex(ValueError,"FLOW_SLOTS"):
+            f.stage([(0,[1])],(0,2),flow={0:(1,0)})
+        self.assertIsNone(f.plan)
         self.assertEqual(f.editor.state(),before)
         count = 100
         f.source([{"text":f"第{i}组"} for i in range(count)])

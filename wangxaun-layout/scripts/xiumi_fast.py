@@ -13,9 +13,10 @@ from xiumi_controls import Controls, IMAGE_KEY, TOP
 from xiumi_design import arrange
 from xiumi_edge import Session, edge
 from xiumi_layout import template_brief
-from xiumi_plan import bind_images, catalog, from_word, make_plan, slots_in
+import xiumi_mcp as mcp
+from xiumi_plan import PlanError, bind_images, catalog, check_components, from_word, make_plan, slots_in
 from xiumi_proofs import phone_sheets, photo_sheets
-from xiumi_reader import phone_widths
+from xiumi_reader import capture_albums, phone_widths
 from xiumi_runlog import append_entries, now
 from xiumi_sections import propose, reading, summarize
 from xiumi_templates import DRAFT, TemplateShop
@@ -42,8 +43,24 @@ def changed_paths(a, b, path=()):
 
 def difference_kind(path, before, after):
     """Hints for explicit review only. Never change the strict comparison or server baseline."""
-    if path[:1] != ("items",):
+    item = path[:1] == ("items",)
+    cover = path == ("cover",) or (len(path) == 2 and path[0] == "covers" and path[1] in (0, 1))
+    if not item and not cover:
         return "other"
+    if item and path[-2:] in (("_comp", "$$tnEditingAttr"), ("$$tnEditingAttr", "selected")):
+        if path[-1] == "selected" and path[-3:] != ("_comp", "$$tnEditingAttr", "selected"):
+            return "other"
+        try:
+            for key in path[:-1]:
+                before, after = before[key], after[key]
+            values = [d[path[-1]] for d in (before, after) if path[-1] in d]
+        except (KeyError, IndexError, TypeError):
+            return "other"
+        if path[-1] == "$$tnEditingAttr":
+            if not all(isinstance(d, dict) and set(d) == {"selected"} for d in values):
+                return "other"
+            values = [d["selected"] for d in values]
+        return "selection" if values and all(type(v) is bool for v in values) else "other"
     for key in path:
         try:
             before, after = before[key], after[key]
@@ -54,15 +71,14 @@ def difference_kind(path, before, after):
     if path[-3:] == ("_comp", "_viewport", "_FRONTVIEW") and all(
             re.fullmatch(r"b\d+:[\da-f:]+", s) for s in (before, after)):
         return "frontView"
-    if (path[-1] == "src" and re.fullmatch(r"img\d+", str(path[-2])) and
-            before == "https:" + after and after.startswith("//img.xiumi.us/xmi/")):
+    if ((cover or path[-1] == "src" and re.fullmatch(r"img\d+", str(path[-2]))) and
+            before == "https:" + after and re.fullmatch(r"//img\.xiumi\.us/xmi/[^\s\\]+", after)):
         return "imageProtocol"
     return "other"
 
 
-def audit_canvas(editor, bound, inventory):
-    """Compare the rendered text, formatting and editable pictures with the source plan."""
-    editor._guard()
+def render_rows(bound, inventory):
+    """One shared group and item numbering for the editor, phone and targeted repair."""
     rows = []
     for block in bound["blocks"]:
         original = inventory["groups"][block["source"]]["slots"]
@@ -75,6 +91,31 @@ def audit_canvas(editor, bound, inventory):
             else:
                 row.append(slot)
         rows.append(row)
+    return rows
+
+
+def phone_refs(bound, inventory):
+    refs = []
+    for index, row in enumerate(render_rows(bound, inventory)):
+        block = bound["blocks"][index]
+        design = inventory["groups"][block["source"]].get("design", {})
+        framed = bool(design.get("bordered") and (block.get("frame") or block.get("flow")))
+        for part, value in enumerate(row):
+            if value.get("decoration"):
+                continue
+            ref = {"group":bound["replace"][0]+index, "part":part, "framed":framed}
+            if value.get("kind") == "image":
+                ref.update(url=value["url"], role="image")
+            else:
+                ref.update(text="".join(r["text"] for r in value["runs"]), role=value["role"])
+            refs.append(ref)
+    return refs
+
+
+def audit_canvas(editor, bound, inventory):
+    """Compare the rendered text, formatting and editable pictures with the source plan."""
+    editor._guard()
+    rows = render_rows(bound, inventory)
     script = Path(__file__).with_name("xiumi_audit.js").read_text(encoding="utf-8")
     result = editor.page.locator(TOP).evaluate_all(script.replace("__IMAGE_KEY__", IMAGE_KEY), {
         "start": bound["replace"][0], "rows": rows, "lineHeight": bound["lineHeight"]})
@@ -92,7 +133,9 @@ def timed(stage):
                 result = fn(self, *args, **kwargs)
             except Exception as exc:
                 code = re.match(r"(?:PAGE_SCRIPT_FAILED )?([A-Z][A-Z_0-9]{2,63})\b", str(exc))
-                self.note(stage, "error", error=type(exc).__name__, code=code[1] if code else None,
+                details = exc.context if isinstance(exc, PlanError) else {}
+                reason = code[1] if code else stage.upper() + "_INPUT" if isinstance(exc, ValueError) else None
+                self.note(stage, "error", error=type(exc).__name__, code=reason, **details,
                           elapsed_ms=round((monotonic()-start)*1000))
                 raise
             self.note(stage, "ok", elapsed_ms=round((monotonic()-start)*1000))
@@ -111,6 +154,10 @@ class FastLayout:
         self.plan = self.inventory = self.saved = None
         self.composed = self.signed = self.fields = False
         self.reviewable = self.reopened_checked = False
+        self._resumed = False
+        self._revision = None
+        self._pending_patch = self._undo_patch = None
+        self._trial = None
 
     def note(self, stage, status, **details):
         append_entries(self.log, [{"time": now(), "source": "agent", "stage": stage,
@@ -123,6 +170,8 @@ class FastLayout:
 
     @timed("labels")
     def labels(self):
+        if (self.cache / "mcp-pending.json").exists():
+            raise RuntimeError("MCP_PENDING 请用原稿编号接入，只读核对上次提交")
         if self.session or self.shop:
             raise RuntimeError("请复用当前会话")
         self.shop = TemplateShop(self.context, self.log)
@@ -150,7 +199,8 @@ class FastLayout:
 
     def connect(self, created, *, images=()):
         match = DRAFT.fullmatch(created.url)
-        if not match or self.shop.created_pages() != [created] or not self.shop.attempted:
+        if (not match or not self.shop.attempted or created.url in self.shop.existing or
+                self.shop.created_pages() != [created]):
             raise RuntimeError("请核对本次新建的唯一草稿")
         return self.open(match.group(1), created, images=images)
 
@@ -163,6 +213,19 @@ class FastLayout:
         self.page = self.editor.page
         self.controls = Controls(self.editor)
         baseline = self.session.begin()
+        if (self.cache / "mcp-pending.json").exists():
+            self.session.baseline = None
+            record = json.loads((self.cache / "mcp-pending.json").read_text(encoding="utf-8"))
+            if record["canvas"]["draft"] != draft:
+                raise RuntimeError("MCP_TARGET 槽位记录与目标稿不一致，请使用原稿号")
+            return {"draft": draft, "resume": "已有槽位提交记录，只读执行 fast.mcp_verify(reader)"}
+        if (self.cache / "save-attempt.json").exists():
+            self._resumed = True
+            self.session.baseline = None
+            record = json.loads((self.cache / "save-attempt.json").read_text(encoding="utf-8"))
+            if record.get("draft") != draft:
+                raise RuntimeError("WRONG_DRAFT 保存记录与目标稿不一致，请使用本稿的任务日志")
+            return {"draft": draft, "resume": "已尝试保存，只读执行 fast.recheck_save()"}
         selected = self.upload(images) if images else None
         return {"draft": draft, "title": baseline["title"], "upload": selected,
                 "components": self.scan() if baseline["fingerprint"]["groups"] else "空稿，请先插入模板"}
@@ -175,6 +238,107 @@ class FastLayout:
         self.inventory = self.editor.plan("inventory")
         self._cache("components.json", self.inventory)
         return catalog(self.inventory["groups"])
+
+    @timed("mcp_check")
+    def mcp_check(self, reader, *, reopened=False):
+        """Cross-check the saved draft. Unsubmitted canvas edits stay in the Edge workflow."""
+        if reopened:
+            if not self.saved or not self.reopened_checked:
+                raise RuntimeError("MCP_BASELINE 请先核对已保存稿的独立重开页")
+            editor, baseline = self.session.check, self.saved["reopened"]
+        else:
+            if not self.session or self.session.baseline is None:
+                raise RuntimeError("MCP_BASELINE 需要已核实的保存版本")
+            editor, baseline = self.editor, self.session.baseline
+        if editor.state()!=baseline:
+            raise RuntimeError("MCP_STALE 编辑页已有变化，请保留现场并核对")
+        server,canvas,info = mcp.review(editor,reader)
+        if editor.state()!=baseline:
+            raise RuntimeError("MCP_STALE 核对期间画布发生变化")
+        result = mcp.summary(server,canvas,info)
+        self.note("mcp_coverage","ok",**result)
+        self._cache("mcp-alignment.json",info)
+        return result
+
+    @timed("mcp_preflight")
+    def mcp_preflight(self, reader, replacements):
+        """Return arguments only. The connected Xiumi tool must perform the remote dry run."""
+        self._trial = None
+        if (not self.session or self.composed or self.saved or self.controls.uploading or
+                self.session.baseline is None or self.editor.state()!=self.session.baseline or
+                (self.cache / "mcp-pending.json").exists()):
+            raise RuntimeError("MCP_BASELINE 需要独立接入的已保存稿，禁止两边同时写稿")
+        server,canvas,info = mcp.review(self.editor,reader)
+        request = mcp.preflight(server,canvas,replacements)
+        self._trial = (server,canvas,dict(replacements))
+        self.note("mcp_coverage","ok",**mcp.summary(server,canvas,info))
+        return request
+
+    @timed("mcp_submission")
+    def mcp_submission(self, reader, raw, *, checked):
+        """Lock the browser before returning a reviewed payload. Never dispatch or retry it here."""
+        if (checked is not True or not self._trial or self.composed or self.controls.uploading or
+                self.session.baseline is None or self.editor.state()!=self.session.baseline):
+            raise RuntimeError("MCP_REVIEW 请核对授权、稿号、原文、预检结果和未保存改动")
+        server,canvas,replacements = self._trial
+        self._trial = None
+        request = mcp.check_submission(reader,self.editor,self.session.check,server,canvas,replacements,raw)
+        with (self.cache / "mcp-pending.json").open("x",encoding="utf-8") as out:
+            json.dump({"server":server,"canvas":canvas,"replacements":replacements},out,ensure_ascii=False)
+        self.session.baseline = None
+        return request
+
+    def _mcp_record(self, reader):
+        marker = self.cache / "mcp-pending.json"
+        if not marker.is_file() or not self.session or self.session.baseline is not None:
+            raise RuntimeError("MCP_NO_RECORD 请检查本次槽位提交记录")
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        server, canvas = record["server"], record["canvas"]
+        if reader.account!=server["account"] or self.session.check.url!=(
+                "https://xiumi.us/studio/v5"+canvas["draft"]):
+            raise RuntimeError("MCP_TARGET 恢复记录的账号或稿号不匹配")
+        return marker, record
+
+    @timed("mcp_verify")
+    def mcp_verify(self, reader, updated_slots=None):
+        marker, record = self._mcp_record(reader)
+        server, canvas = record["server"], record["canvas"]
+        receipt = marker.with_suffix(".receipt")
+        if updated_slots is not None:
+            valid = (isinstance(updated_slots, list) and all(isinstance(n, str) for n in updated_slots)
+                     and sorted(updated_slots) == sorted(record["replacements"]))
+            # Store the verdict before navigation. An interrupted reload must not erase a receipt.
+            receipt.write_text("match" if valid else "mismatch", encoding="utf-8")
+        self.session.check._guard()
+        self.session.check.navigate()
+        latest,current,_ = mcp.review(self.session.check, reader)
+        result = mcp.verify_change(server,canvas,latest,current,record["replacements"])
+        result["receipt"] = receipt.is_file()
+        if result["receipt"] and receipt.read_text(encoding="utf-8") != "match":
+            result["verified"] = False
+            result["checks"]["receipt"] = False
+        self.note("mcp_result","ok" if result["verified"] else "error", **result)
+        if result["verified"]:
+            self.session.backup("mcp-verified",record)
+            marker.unlink()
+            receipt.unlink(missing_ok=True)
+        return result
+
+    @timed("mcp_unsent")
+    def mcp_unsent(self, reader, *, confirmed):
+        """Release an explicitly abandoned payload only if the server never moved."""
+        marker, record = self._mcp_record(reader)
+        if confirmed is not True or marker.with_suffix(".receipt").exists():
+            raise RuntimeError("MCP_PENDING 未能确认请求从未发出，只读核对提交结果")
+        check = self.session.check
+        check._guard()
+        check.navigate()
+        _, current, _ = mcp.review(check, reader, expected=record["server"])
+        if current != record["canvas"] or mcp.native(self.editor) != current:
+            raise RuntimeError("MCP_STALE 双页与原记录不一致，保留现场")
+        self.session.backup("mcp-unsent", record)
+        marker.unlink()
+        return {"submitted": False, "changed": []}
 
     @timed("source")
     def source(self, parts, *, genre=None):
@@ -198,6 +362,8 @@ class FastLayout:
         self.design = {}
         plan, self.design = arrange(self.parts, self.inventory, self.outline if outline is None else outline,
                                     replace=replace, **options)
+        self._cache("design.json", self.design)
+        self.note("components", "ok", group=self.design["body"], rejected=self.design["rejected"][:12])
         return plan
 
     @timed("propose")
@@ -243,24 +409,8 @@ class FastLayout:
             raise RuntimeError("请确认模板组和当前写入状态")
         self.plan = None
         plan = make_plan(self.parts, groups, replace, **options)
+        check_components(plan, self.inventory, groups)
         plan["fingerprint"] = self.inventory["fingerprint"]
-        count = plan["fingerprint"]["groups"]
-        if sum(replace) > count or any(b["source"] >= count for b in plan["blocks"]):
-            raise ValueError("组号或替换范围超出当前画布")
-        for block in plan["blocks"]:
-            prototype = self.inventory["groups"][block["source"]]
-            candidates = prototype.get("candidates", {})
-            if "headingSize" in block and not candidates.get("headingCandidate"):
-                raise ValueError("请核对装饰小标题的三栏结构")
-            if "frame" in block:
-                if any(index not in candidates.get("frameCandidates", {}).get(kind, [])
-                       for kind, index in zip(("text", "image", "pair"), block["frame"])):
-                    raise ValueError("请核对外框内的子组件下标和类型")
-            elif block["flow"] is None:
-                actual = prototype["slots"]
-                if len(block["slots"]) != len(actual) or any(
-                        v and v["kind"] != s["kind"] for v, s in zip(block["slots"], actual)):
-                    raise ValueError(f"请核对组 {block['source']} 的文字、图片槽顺序和数量")
         files = list(dict.fromkeys(s["file"] for b in plan["blocks"] for s in slots_in(b)
                                   if s and s["kind"] == "image" and s["file"] not in self.assets))
         if upload and files:
@@ -287,6 +437,7 @@ class FastLayout:
             raise RuntimeError("请核对原文、字重、图片与计划，确保上传已确认且正文尚未写入")
         result = self.editor.plan("compose", bind_images(self.plan, self.assets))
         self.composed = True
+        self._pending_patch = self._undo_patch = None
         return result
 
     def rollback(self):
@@ -305,12 +456,81 @@ class FastLayout:
             self.reopened_checked = False
             if editor.state() != self.saved["reopened"]:
                 raise RuntimeError("STALE_DRAFT 重开页已变化，请重新核对")
-        result = audit_canvas(editor, bind_images(self.plan, self.assets), self.inventory)
+        bound = self.plan if self._resumed else bind_images(self.plan, self.assets)
+        result = audit_canvas(editor, bound, self.inventory)
         self._cache("audit-reopened.json" if reopened else "audit.json", result)
         self.note("coverage", "error" if result["issues"] else "ok", reopened=reopened,
-                  issues=len(result["issues"]), warnings=len(result["warnings"]))
+                  issues=len(result["issues"]), warnings=len(result["warnings"]),
+                  problems=result["issues"][:12])
         if reopened:
             self.reopened_checked = not result["issues"]
+        return result
+
+    @timed("plan_repairs")
+    def plan_repairs(self, changes):
+        """Review native style deltas. Never take a raw DOM path or manuscript from preview notes."""
+        self._pending_patch = None
+        if not self.composed or self.saved or self.session.baseline is None:
+            raise RuntimeError("REPAIR_BASELINE 已保存稿请先通过重开核验，再开始返修")
+        if not isinstance(changes, list) or not changes:
+            raise ValueError("REPAIR_EMPTY 请提供要核对的组号、项号及样式")
+        bound = self.plan if self._resumed else bind_images(self.plan, self.assets)
+        refs = {(r["group"],r["part"]):r["role"] for r in phone_refs(bound,self.inventory)}
+        selected, edits = set(), []
+        for edit in changes:
+            if not isinstance(edit, dict) or set(edit) != {"group","part","style"}:
+                raise ValueError("REPAIR_FIELDS 每项只提供 group、part、style")
+            key = (edit["group"],edit["part"])
+            style = edit["style"]
+            if (any(type(n) is not int for n in key) or key not in refs or key in selected or
+                    not isinstance(style, dict) or not style or not set(style) <= {
+                        "group_before","group_after","gap","caption_px","caption_color",
+                        "heading_width","natural","wrap"}):
+                raise ValueError("REPAIR_LOCATION 请检查组号、项号、样式和重复目标")
+            # Never send arbitrary objects, paths or executable expressions.
+            if any(type(v) not in (int,float,bool,str) or isinstance(v,str) and len(v)>12
+                   for v in style.values()):
+                raise ValueError("REPAIR_STYLE 样式值应为短字符串、布尔值或数字")
+            selected.add(key)
+            edits.append(dict(edit, role=refs[key], style=dict(style)))
+        before = self.editor.state()
+        if self.audit()["issues"]:
+            raise RuntimeError("REPAIR_CONTENT 先核实原文、图序和编辑性，未改样式")
+        data = {"fingerprint":before["fingerprint"], "changes":edits, "apply":False}
+        result = self.editor.plan("repair",data)
+        if self.editor.state() != before:
+            raise RuntimeError("STALE_DRAFT 画布发生变化，请重新核对")
+        self._pending_patch = (before,data)
+        self._cache("repair-review.json",result)
+        return result
+
+    @timed("repair")
+    def repair(self, *, checked):
+        if checked is not True or not self._pending_patch or self.saved or self.session.baseline is None:
+            raise RuntimeError("REPAIR_REVIEW 请先检查本次 plan_repairs 的差异")
+        before, data = self._pending_patch
+        self._pending_patch = None
+        snapshot = self.editor.state(snapshot=True)
+        if {k:v for k,v in snapshot.items() if k!="items"} != before:
+            raise RuntimeError("STALE_DRAFT 画布已变化，未返修")
+        self.session.backup("before-repair", snapshot)
+        result = self.editor.plan("repair", dict(data,apply=True))
+        self._undo_patch = self.editor.state()
+        try:
+            if self.audit()["issues"]:
+                raise RuntimeError("REPAIR_VERIFY 样式修改后正文核验失败")
+        except Exception:
+            self.undo_repair()
+            raise
+        return result
+
+    @timed("undo_repair")
+    def undo_repair(self):
+        if (not self._undo_patch or self.saved or self.session.baseline is None or
+                self.editor.state() != self._undo_patch):
+            raise RuntimeError("REPAIR_STALE 没有可撤销的本次返修，或画布已有其他修改")
+        result = self.editor.plan("undoRepair")
+        self._undo_patch = self._pending_patch = None
         return result
 
     @timed("footer")
@@ -332,13 +552,41 @@ class FastLayout:
 
     @timed("save")
     def save(self, *, checked, skip_own_recovery=False):
+        if (self.cache / "save-attempt.json").exists():
+            raise RuntimeError("SAVE_ATTEMPTED 已尝试保存，请只读执行 fast.recheck_save()")
         if checked is not True or not (self.composed and self.signed and self.fields):
             raise RuntimeError("需核对全文、可编辑性、落款名片及分享信息后再保存")
-        self.saved = self.session.save(skip_own_recovery=skip_own_recovery)
+        audited = self.editor.state()
+        if self._revision is not None and audited == self._revision:
+            raise RuntimeError("UNCHANGED_DRAFT 尚无新改动，未重复保存")
+        report = self.audit()
+        if report["issues"]:
+            problem = report["issues"][0]
+            raise RuntimeError(f"AUDIT_FAILED 组 {problem['group']} 项 {problem['item']} "
+                               f"{problem['code']}，未保存，请检查 audit.json")
+        self._cache("before-save.json", self.plan if self._resumed else bind_images(self.plan, self.assets))
+        return self._comparison(self.session.save(skip_own_recovery=skip_own_recovery, audited=audited))
+
+    @timed("recheck_save")
+    def recheck_save(self):
+        if not self.session:
+            raise RuntimeError("NO_TARGET 请用原日志接入同一草稿")
+        self.saved = None
+        saved = self.session.recheck_save()
+        if self._resumed:
+            self.plan = json.loads((self.cache / "before-save.json").read_text(encoding="utf-8"))
+            self.inventory = json.loads((self.cache / "components.json").read_text(encoding="utf-8"))
+            self.composed = True
+        return self._comparison(saved)
+
+    def _comparison(self, saved):
+        self.saved = saved
+        self._editor_baseline = saved["reopened" if self._resumed and self._revision is None else "expected"]
+        self.reviewable = self.reopened_checked = False
         before, after = self.saved["expected"], self.saved["reopened"]
-        diff = [k for k in before.keys() | after.keys() if before.get(k) != after.get(k)]
-        self.note("reopen", "error" if diff else "ok", different=diff)
-        result = {"identical": self.saved["identical"], "different": sorted(diff),
+        diff = sorted(k for k in before.keys() | after.keys()
+                      if k not in before or k not in after or before[k] != after[k])
+        result = {"identical": self.saved["identical"], "different": diff, "receipt": saved["receipt"],
                   "groups": after["fingerprint"]["groups"]}
         if not result["identical"]:
             snapshots = [json.loads(p.read_text(encoding="utf-8")) for p in
@@ -349,35 +597,73 @@ class FastLayout:
             for path in paths:
                 kind = difference_kind(path, *snapshots)
                 kinds[kind] = kinds.get(kind, 0) + 1
-            self.reviewable = bool(paths) and "other" not in kinds and diff == ["fingerprint"]
+            item_change = any(path[:1] == ("items",) for path in paths)
+            self.reviewable = (bool(paths) and "other" not in kinds and
+                               item_change == ("fingerprint" in diff) and
+                               before["fingerprint"]["groups"] == after["fingerprint"]["groups"])
             result.update(changes=len(paths), first=paths[:6], kinds=kinds,
                           reviewable=self.reviewable)
+        self.note("reopen", "error" if diff else "ok", different=diff, receipt=saved["receipt"],
+                  kinds=result.get("kinds", {}), reviewable=self.reviewable)
         return result
 
-    @timed("preview_capture")
-    def preview(self, *, reviewed_differences=False, widths=(320, 360, 375, 414), grouped=False):
+    def _verified_pages(self, reviewed_differences):
         if not self.saved or not (self.saved["identical"] or (
                 self.reviewable and reviewed_differences is True and self.reopened_checked)):
             raise RuntimeError("请先核对保存与重开差异，勿重复点击保存")
         reader = self.session.check
-        if reader.state() != self.saved["reopened"] or self.editor.state() != self.saved["expected"]:
-            raise RuntimeError("STALE_DRAFT 保存后页面已变化，未打开预览")
+        if reader.state() != self.saved["reopened"] or self.editor.state() != self._editor_baseline:
+            raise RuntimeError("STALE_DRAFT 保存后页面已变化，请重新核对")
+        if not self.reopened_checked:
+            raise RuntimeError("REOPEN_AUDIT_REQUIRED 请先通过 fast.audit(reopened=True)")
+        return reader
+
+    @timed("revision")
+    def begin_revision(self, *, checked, reviewed_differences=False):
+        """A confirmed, verified save can be followed by a real style correction."""
+        if checked is not True:
+            raise RuntimeError("REVISION_UNCONFIRMED 请先核对上一版和待修位置")
+        reader = self._verified_pages(reviewed_differences)
+        reader.navigate()
+        self._verified_pages(reviewed_differences)
+        marker = self.cache / "save-attempt.json"
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        if record.get("expected") != self.session.expected_file.name:
+            raise RuntimeError("STALE_DRAFT 保存记录有变化，保留原记录")
+        # Retain the original snapshots. Release this attempt only after the fresh server check.
+        marker.rename(self.session.expected_file.with_suffix(".verified.json"))
+        self.session.baseline = self.saved["reopened"]
+        self._revision = self._editor_baseline
+        self._undo_patch = self._pending_patch = None
+        self.saved = None
+        self.signed = self.fields = True
+        self.reopened_checked = self.reviewable = False
+        return {"draft": self._revision["draft"], "groups": self._revision["fingerprint"]["groups"]}
+
+    @timed("preview_capture")
+    def preview(self, *, reviewed_differences=False, widths=(320, 360, 375, 414), grouped=False,
+                focus=True):
+        reader = self._verified_pages(reviewed_differences)
         # Preview can auto-save. Use the verified server copy after reviewing renderer changes.
         reader.page.bring_to_front()
         frame = 'iframe[src^="https://v.xiumius.cn/board/"]:visible'
         if not reader.page.locator(frame).count():
             reader.page.locator(".btn-img.op-btn.preview").click(timeout=4000)
         reader.page.frame_locator(frame).locator(".tn-reader-paper").wait_for(timeout=12000)
-        labels = {"heading": [], "caption": []}
-        for block in self.plan["blocks"]:
-            for slot in slots_in(block):
-                if slot and slot["kind"] == "text":
-                    for p in slot["paragraphs"]:
-                        if p["role"] in labels:
-                            labels[p["role"]].append("".join(r["text"] for r in p["runs"]).strip())
-        self.widths = phone_widths(reader, labels["heading"], widths, labels["caption"])
-        self._cache("widths.json", self.widths)
+        refs = phone_refs(self.plan if self._resumed else bind_images(self.plan, self.assets), self.inventory)
+        labels = {role:[r["text"] for r in refs if r["role"] == role] for role in ("heading", "caption")}
         self.shots = reader.preview_shots(self.cache)
+        self.albums = capture_albums(reader, self.cache)
+        self._cache("albums.json", self.albums)
+        self.widths = phone_widths(reader, labels["heading"], widths, labels["caption"],
+                                   expected=refs, evidence=self.cache if focus else None)
+        self.focus = list(dict.fromkeys(self.cache / n["shot"] for row in self.widths
+                                        for n in row["visual"]["notes"] if "shot" in n))
+        self.note("phone_check", "ok", widths=[row["width"] for row in self.widths],
+                  review=[row["width"] for row in self.widths if row["check"]], shots=len(self.focus),
+                  albums=len(self.albums), album_review=[a["shot"] for a in self.albums
+                      if not a["last"] or a["missed"] or a["clipped"]])
+        self._cache("widths.json", self.widths)
         return phone_sheets(self.shots) if grouped else self.shots
 
 

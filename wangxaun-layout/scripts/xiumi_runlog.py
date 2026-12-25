@@ -55,6 +55,8 @@ def finish_run(log):
     is_reparse_point = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     if not stat.S_ISDIR(info.st_mode) or is_reparse_point or cache.resolve(strict=True) != cache:
         raise ValueError("任务缓存路径已变化，请保留现有文件并检查目录")
+    if (cache / "mcp-pending.json").exists():
+        raise ValueError("MCP_PENDING 槽位提交尚未核实，请保留本次缓存并执行 mcp_verify")
     shutil.rmtree(cache)
     return "ok", "已清理本次任务缓存"
 

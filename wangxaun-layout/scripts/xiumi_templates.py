@@ -1,5 +1,6 @@
 """Tag-only Xiumi member template selection inside the existing Edge session."""
 
+import json
 from pathlib import Path
 import re
 from time import monotonic
@@ -18,6 +19,7 @@ PREVIEW = '.show-action[ng-click*="onPreviewShowGoodsClicked"]'
 DRAFT = re.compile(r"https://xiumi\.us/studio/v5(#/paper/for/[0-9]+/cube/[0-9]+)")
 PAPER = re.compile(r"https://xiumi\.us/studio/v5#/paper/for/[0-9]+")
 LIMIT = 20
+CREATE_WAIT = 6
 USE = re.compile(r"另存给自己|(?:会员|立即|直接|点击|免费)?使用(?:此|该|本)?(?:模板)?|套用(?:此|该|本)?模板|用此模板创建图文")
 MEMBER = """label[ng-model="goodsesCtrl.priceFilter"][uib-btn-radio="'member'"]"""
 SORT = """label[ng-model="goodsesCtrl.sortBy"][uib-btn-radio="'comprehensive'"]"""
@@ -38,6 +40,9 @@ class TemplateShop:
         self.attempted = False
         self.context = context
         self.original_pages = set(context.pages)
+        self.creation = self.cache / "creation.json"
+        self.existing = set()
+        self.pending_link = None
 
     def open(self):
         if self.attempted:
@@ -255,8 +260,13 @@ class TemplateShop:
 
     def create(self, button):
         """Click one verified member-use control in the chosen preview or card."""
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        if self.creation.exists():
+            raise RuntimeError("CREATE_ATTEMPTED 本次已有建稿记录，请只读查找，勿重复创建")
         if not self.selected:
             raise RuntimeError("请先打开选定会员模板的预览并确认可用")
+        # Snapshot just the visible edit IDs, never open any existing work.
+        self.existing = self._prior_links()
         card = self._card(self.selected)
         modal = self.page.locator(".modal:visible")
         scope = modal if modal.count() else card
@@ -278,11 +288,27 @@ class TemplateShop:
         if control.count() != 1 or not control.is_enabled():
             raise RuntimeError("使用入口不唯一或不可用，请检查当前预览和会员权益")
         self.original_pages = set(self.context.pages)
+        self.existing.update(link for p in self.original_pages if (link := self._edit_link(p.url)))
+        self.started_ms = self.page.evaluate("Date.now()")
+        # An interrupted click must not turn into a second copy after a console restart.
+        with self.creation.open("x", encoding="utf-8") as out:
+            json.dump({"start": self.started_ms, "existing": sorted(self.existing),
+                       "title": self.batch[self.selected - 1]["title"]}, out, ensure_ascii=False)
         self.attempted = True
         self._note("start", f"已选第 {self.selected} 套，准备创建一份会员模板草稿")
-        self.started_ms = self.page.evaluate("Date.now()")
-        control.click(timeout=5000)
-        until = monotonic() + 12
+        try:
+            control.click(timeout=5000)
+            self._await_creation()
+        except BrowserTimeout:
+            self._note("error", "建稿或回执等待超时，只读核对新稿")
+        if not self.created_pages():
+            self.pending_link = self.find_created()
+            raise RuntimeError("DRAFT_REVIEW_REQUIRED 请核对账号、所选模板和候选 " +
+                               self.pending_link + "，不要再次创建")
+        return self.created()
+
+    def _await_creation(self):
+        until = monotonic() + CREATE_WAIT
         while monotonic() < until:
             if self.created_pages() or self.page.is_closed():
                 break
@@ -291,12 +317,60 @@ class TemplateShop:
                 self._follow_receipt(receipt)
                 break
             self.page.wait_for_timeout(100)
-        return self.created()
+
+    @staticmethod
+    def _edit_link(href):
+        if not isinstance(href, str):
+            return None
+        if PAPER.fullmatch(href):
+            href += "/cube/0"
+        return href if DRAFT.fullmatch(href) and href.endswith("/cube/0") else None
+
+    def _papers(self, page):
+        page.goto(PAPERS, wait_until="domcontentloaded", timeout=6000)
+        cards = page.locator(".show-item:visible:not(.ng-leave)")
+        cards.first.wait_for(timeout=2200)
+        page.wait_for_function("() => !document.querySelector('.show-item.ng-enter,.show-item.ng-leave')",
+                               timeout=2500)
+        if page.url.partition("?")[0] != PAPERS:
+            raise RuntimeError("DRAFT_UNCONFIRMED 请核对我的图文页面和登录账号")
+        return cards
+
+    def _prior_links(self):
+        from playwright.sync_api import Error as BrowserError
+        page = self.context.new_page()
+        try:
+            links = self._papers(page).evaluate_all("""cards => cards.flatMap(card =>
+              [...card.querySelectorAll('a[href]')].map(a => a.href))""")
+            return {link for href in links if (link := self._edit_link(href))}
+        except (BrowserError, RuntimeError):
+            self._note("skipped", "建稿前作品列表不可用，仍须唯一回执或独立人工核对")
+            return set()
+        finally:
+            page.close()
+
+    def find_created(self):
+        """Read a possible candidate only. No editor open, upload, confirmation or retry."""
+        from playwright.sync_api import Error as BrowserError
+        if not self.creation.is_file():
+            raise RuntimeError("NO_CREATE_RECORD 本次没有建稿记录")
+        record = json.loads(self.creation.read_text(encoding="utf-8"))
+        self.started_ms, self.existing = record["start"], set(record["existing"])
+        page = self.context.new_page()
+        try:
+            link = self._receipt_link(self._papers(page), record["title"])
+            self._note("ok", "只读查到唯一同名新候选，仍需核对账号和画布")
+            return link
+        except BrowserError as exc:
+            raise RuntimeError("DRAFT_UNCONFIRMED 未能读取作品列表，请检查建稿结果，勿重建") from exc
+        finally:
+            page.close()
 
     def _follow_receipt(self, receipt):
         """Some member templates only acknowledge the copy, without opening an editor."""
         title = self.batch[self.selected - 1]["title"]
-        message = r"另存成功\s*'" + re.escape(title) + r"'\s*已经成功保存到\s*'我的图文'\s*中\s*确定"
+        message = (r"""另存成功\s*['"‘“]""" + re.escape(title) +
+                   r"""['"’”]\s*已(?:经)?成功保存到\s*['"‘“]我的图文['"’”]\s*中[。！!]?\s*确定""")
         if (receipt.count() != 1 or not re.fullmatch(message, receipt.inner_text().strip()) or
                 self.page.url.partition("?")[0] != SHOP):
             raise RuntimeError("DRAFT_UNCONFIRMED 另存回执与所选模板不符，请核对，勿重建")
@@ -327,21 +401,23 @@ class TemplateShop:
             e.textContent.trim() === title)).map(card => {
               const dates = card.querySelectorAll('.time');
               const m = dates.length === 1 && dates[0].textContent.trim()
-                .match(/^(\d{4})年(\d{1,2})月(\d{1,2})日\s+(\d{1,2}):(\d{2})$/);
-              const time = m && new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5]).getTime();
+                .match(/^(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日\s*(\d{1,2}):(\d{2})(?::[0-5]\d)?$/);
+              const date = m && new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5]);
+              const time = date && date.getMonth() === +m[2]-1 && date.getDate() === +m[3] &&
+                date.getHours() === +m[4] && date.getMinutes() === +m[5] && date.getTime();
               const links = [...card.querySelectorAll('a[href]')].filter(a => a.textContent.trim()==='编辑');
-              return {fresh: time && time >= Math.floor(start/60000)*60000 && time <= now,
+              return {fresh: !!time && time >= Math.floor(start/60000)*60000 &&
+                       time <= Math.min(now, start + 120000),
                       href:links.length===1 ? links[0].href : null};
           });
         }""", [title, self.started_ms])
-        # A second same-titled card, including one with a missing date, needs manual checking.
-        if len(candidates) != 1 or not candidates[0]["fresh"]:
+        # Only proven pre-existing IDs may be excluded. An unknown or duplicated card still blocks.
+        remaining = [(self._edit_link(c["href"]), c["fresh"]) for c in candidates]
+        remaining = [(href, fresh) for href, fresh in remaining if href not in self.existing]
+        if len(remaining) != 1 or not remaining[0][1]:
             raise RuntimeError("DRAFT_UNCONFIRMED 同名作品不唯一或时间不符，请核对回执，勿重建")
-        href = candidates[0]["href"] or ""
-        if PAPER.fullmatch(href):
-            href += "/cube/0"
-        if not DRAFT.fullmatch(href) or not href.endswith("/cube/0") or any(
-                p.url in (href, href.removesuffix("/cube/0")) for p in self.original_pages):
+        href = remaining[0][0]
+        if not href:
             raise RuntimeError("DRAFT_UNCONFIRMED 未定位本次唯一的新稿编辑入口，勿重建")
         return href
 
@@ -351,7 +427,7 @@ class TemplateShop:
 
     def created(self):
         matches = self.created_pages()
-        if len(matches) != 1:
+        if len(matches) != 1 or matches[0].url in self.existing:
             raise RuntimeError("DRAFT_UNCONFIRMED 请核对页面、提示和作品列表，勿再次点击创建")
         self._note("ok", "已识别唯一新稿编辑页，进入双页核验")
         return matches[0]

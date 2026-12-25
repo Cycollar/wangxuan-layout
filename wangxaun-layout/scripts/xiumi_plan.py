@@ -8,6 +8,64 @@ from extract_docx import extract
 from xiumi_layout import paragraphs as split_runs, split_points
 
 
+class PlanError(ValueError):
+    """Report only controlled codes, group numbers and source references to the log."""
+
+    def __init__(self, code, advice, *, group=None, refs=()):
+        self.code = code
+        self.context = {"refs": [i for i in refs if type(i) is int][:12]}
+        if type(group) is int:
+            self.context["group"] = group
+        at = f"组 {group} " if type(group) is int else ""
+        if self.context["refs"]:
+            at += f"原稿 {self.context['refs']} "
+        super().__init__(f"{code} {at}{advice}")
+
+
+def check_components(plan, inventory, groups):
+    """Apply the same structural tests to ranked alternatives and the final numbered plan."""
+    count = len(inventory["groups"])
+    if sum(plan["replace"]) > count or inventory.get("fingerprint", {}).get("groups", count) != count:
+        raise PlanError("INVALID_RANGE", "请刷新组件清单并核对替换范围")
+    for block, (_, refs) in zip(plan["blocks"], groups):
+        source = block["source"]
+        def fail(code, hint):
+            numbers = [n for r in refs for n in (r if isinstance(r, (list, tuple)) else [r])]
+            raise PlanError(code, hint, group=source, refs=numbers)
+        if source >= count:
+            fail("GROUP_RANGE", "原型超出画布，核对组号")
+        prototype = inventory["groups"][source]
+        candidates = prototype.get("candidates", {})
+        slots = prototype["slots"]
+        if "headingSize" in block and (not candidates.get("headingCandidate") or
+                [s["kind"] for s in slots] != ["image", "text", "image"]):
+            fail("HEADING_SHAPE", "请换用三栏装饰标题或单文字组")
+        if "frame" in block:
+            frame = candidates.get("frameCandidates", {})
+            if any(index not in frame.get(kind, []) for kind, index in
+                   zip(("text", "image", "pair"), block["frame"])):
+                fail("FRAME_SHAPE", "请核对单栏内的文字、单图和双图下标")
+        elif block["flow"] is not None:
+            ids = block["flow"]
+            if (sorted(ids) != list(range(len(slots))) or
+                    [slots[i]["kind"] for i in ids] != ["text", "image", "text"][:len(ids)]):
+                fail("FLOW_SLOTS", "依次指定文字、图片及可选图注，覆盖所有槽")
+            if not sibling_slots(slots):
+                fail("FLOW_PATH", "槽位不属于一组连续同级组件，请选固定槽或单栏框")
+        elif len(block["slots"]) != len(slots) or any(
+                value and value["kind"] != s["kind"] for value, s in zip(block["slots"], slots)):
+            fail("SLOT_MISMATCH", "请核对文字、图片槽顺序和数量")
+
+
+def sibling_slots(slots):
+    paths = [s.get("itemPath") or [] for s in slots]
+    if not paths or any(not p or p[:-1] != paths[0][:-1] or type(p[-1]) is not int or
+                        s.get("path", [])[:-1] != p for s, p in zip(slots, paths)):
+        return False
+    indices = sorted(p[-1] for p in paths)
+    return indices == list(range(indices[0], indices[0] + len(slots)))
+
+
 def from_word(docx, directory):
     extract(Path(docx), directory)
     data = json.loads((directory / "manifest.json").read_text(encoding="utf8"))
@@ -83,7 +141,8 @@ def catalog(groups):
 
 
 def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), flow=None,
-              frames=None, fit_headings=None, line_height=None, caption_color=None, splits=None, polish=None):
+              frames=None, fit_headings=None, line_height=None, caption_color=None, splits=None,
+              polish=None, rhythm=None):
     """Compile source references once. Image addresses are bound after receipt matching."""
     skip = skip or {}
     flow = flow or {}
@@ -104,12 +163,23 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
     splits = {} if splits is None else splits
     if not isinstance(splits, dict):
         raise ValueError("请核对分段映射")
+    gaps = {}
+    if rhythm is not None:
+        if not isinstance(rhythm, dict) or not polish or set(rhythm) - {"gaps", "tail", "bodyPx", "titleWidth"}:
+            raise PlanError("SPACING_FORMAT", "请重新生成间距建议")
+        gaps = rhythm.get("gaps")
+        body_px = rhythm.get("bodyPx")
+        if (not isinstance(gaps, dict) or any(type(i) is not int or i not in ids or i in skip or
+                type(g) is not int or not 0 <= g <= 32 for i, g in gaps.items()) or
+                rhythm.get("tail") not in (None, 12) or rhythm.get("titleWidth") not in (None, 92) or
+                body_px is not None and (type(body_px) not in (int, float) or not 0 < body_px <= 200)):
+            raise PlanError("SPACING_VALUE", "请核对间距、标题宽度和正文字号")
     for i, points in splits.items():
         if (type(i) is not int or i not in ids or i in skip or i in headings or i in captions
                 or "file" in parts[i-1] or not isinstance(points, (list, tuple)) or not points
                 or any(type(x) is not int for x in points) or sorted(set(points)) != list(points)
                 or not set(points) <= set(split_points(parts[i-1]))):
-            raise ValueError(f"请核对第 {i} 项分段位置")
+            raise PlanError("SPLIT_POINT", "请核对分段位置或保留原段", refs=[i])
     order, blocks = [], []
 
     def slot(ref):
@@ -117,23 +187,25 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
             return None
         refs = ref if isinstance(ref, list) else [ref]
         if not refs or any(type(x) is not int or x not in ids for x in refs):
-            raise ValueError(f"未知原稿编号 {ref}")
+            raise PlanError("SOURCE_ID", "请核对原稿编号", group=source, refs=refs)
         order.extend(refs)
         values = [parts[x - 1] for x in refs]
         if any("file" in p for p in values):
             if len(refs) != 1 or not values[0]["file"] or refs[0] in captions or refs[0] in headings:
-                raise ValueError(f"缺图或将图片与文字合用槽位 {refs}")
+                raise PlanError("IMAGE_SLOT", "缺图或将图片与文字合用槽位", group=source, refs=refs)
             return {"kind": "image", "file": str(Path(values[0]["file"]).resolve())}
         paragraphs = []
         for i, p in zip(refs, values):
             role = "caption" if i in captions else "heading" if i in headings else "body"
             runs = p.get("runs", [{"text": p["text"]}])
             if not p["text"].strip() or "".join(r["text"] for r in runs) != p["text"]:
-                raise ValueError(f"第 {i} 项文字或字重范围不完整")
-            if i in splits:
-                paragraphs.extend({"role": role, "runs": chunk} for chunk in split_runs(runs, splits[i]))
-            else:
-                paragraphs.append({"role": role, "runs": runs})
+                raise PlanError("SOURCE_RUNS", "请核对文字或字重范围", group=source, refs=[i])
+            chunks = split_runs(runs, splits[i]) if i in splits else [runs]
+            for index, chunk in enumerate(chunks):
+                paragraph = {"role": role, "runs": chunk}
+                if rhythm and paragraphs:
+                    paragraph["gap"] = 10 if index else gaps.get(i, 12)
+                paragraphs.append(paragraph)
         return {"kind": "text", "paragraphs": paragraphs}
 
     for source, refs in groups:
@@ -145,6 +217,7 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
             raise ValueError("请指定同框的文字、可选单图和双栏子组件下标")
         slots = []
         for ref in refs:
+            offset = len(order)
             if isinstance(ref, tuple):
                 if not frame or len(frame) != 3 or len(ref) != 2 or any(type(x) is not int for x in ref):
                     raise ValueError("双图须指定同框双栏原型和两个原稿图片编号")
@@ -154,6 +227,8 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
                 slots.append({"kind": "pair", "images": pair})
             else:
                 slots.append(slot(ref))
+            if len(order) > offset and order[offset] in gaps:
+                slots[-1]["gap"] = gaps[order[offset]]
         if frame and (not slots or None in slots or len(frame) < 2 and any(s["kind"] != "text" for s in slots)):
             raise ValueError("同框内容不能为空，图片须指定相应原型")
         prototypes = flow.get(source)
@@ -174,8 +249,12 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
         blocks.append(block)
     if not order:
         raise ValueError("EMPTY_PLAN 计划中至少应包含一项原稿内容")
-    if order != [i for i in range(1, len(parts) + 1) if i not in skip]:
-        raise ValueError("SOURCE_ORDER 原稿漏排、重复或乱序。仅用 skip 标记标题、摘要、署名等已核实的非正文项")
+    expected = [i for i in range(1, len(parts) + 1) if i not in skip]
+    if order != expected:
+        k = next((i for i, (a, b) in enumerate(zip(order, expected)) if a != b),
+                 min(len(order), len(expected)))
+        raise PlanError("SOURCE_ORDER", "原稿漏排、重复或乱序，核对首个差异和 skip",
+                        refs=expected[k:k+1] + order[k:k+1])
     result = {"replace": replace, "blocks": blocks, "lineHeight": line_height,
               "captionColor": caption_color, "skip": skip}
     if polish is not None:
@@ -184,6 +263,8 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
                 not re.fullmatch(r"#[0-9a-fA-F]{6}", str(polish["heading"]))):
             raise ValueError("请核对标题色和装饰设置")
         result["polish"] = polish
+    if rhythm:
+        result["rhythm"] = {k: v for k, v in rhythm.items() if k != "gaps"}
     return result
 
 

@@ -15,7 +15,7 @@ STYLES = {
     "学院新闻": (r"学院|召开|举行|开展|座谈|调研|会议", "清晰分节，横图与合影通栏", "新闻|简报|会议|校园|活动"),
 }
 SINGLE_FIRST = {"人物采访", "节日推文", "活动预告", "喜报"}
-PROTECTED = re.compile(r"^(?:[问答QA]\s*[：:]|[-•●◆]|[（(]?[一二三四五六七八九十\d]+[)）、.．]|图\s*\d)")
+PROTECTED = re.compile(r"^(?:[问答QA]\s*\d*\s*[：:]|[-•●◆]|[（(]?[一二三四五六七八九十\d]+[)）、.．]|图\s*\d)", re.I)
 # Split only after independent sentences, not after punctuation inside dialogue.
 BOUNDARY = re.compile(r"[“‘「『（【《(”’」』）】》)]|[。！？]+")
 TURN = re.compile(r"随后|接着|与此同时|此外|最后|下一步|会后|活动中|交流中|学院|同学们")
@@ -40,24 +40,31 @@ def split_points(part):
             pos = match.end()
             if pos < len(text) and not text[pos].isspace() and text[pos] not in "，、；：”’」』）】》)":
                 ends.append(pos)
-    cuts, start, k = [], 0, 0
-    while len(text) - start > 150:
-        target = min(115, (len(text) - start) // 2)
-        choices = []
-        while k < len(ends):
-            point = ends[k]
-            size = point - start
-            if size >= 38 and len(text) - point >= 38:
-                penalty = abs(size - target) - 18 * bool(TURN.match(text, point))
-                choices.append((penalty, point))
-            if size >= 150:
+    if stack or not ends:
+        return []
+    # Optimize the whole paragraph so an attractive first cut cannot strand a dense tail.
+    # Keep one earlier choice for sentences that alone exceed the preferred length.
+    points = [0, *ends, len(text)]
+    costs, parents = {0: 0}, {}
+    for k, end in enumerate(points[1:], 1):
+        for j in range(k-1, -1, -1):
+            start = points[j]
+            length = end-start
+            if length < 38 or start not in costs:
+                continue
+            penalty = (length-105)**2 + 900 + max(0, length-150)**2 * 12 + 10000*(length > 150)
+            if start and TURN.match(text, start):
+                penalty -= 800
+            cost = costs[start] + penalty
+            if cost < costs.get(end, float("inf")):
+                costs[end], parents[end] = cost, start
+            if length > 150:
                 break
-            k += 1
-        if not choices:
-            break
-        start = min(choices)[1]
-        cuts.append(start)
-    return cuts
+    cuts, cursor = [], len(text)
+    while parents.get(cursor):
+        cursor = parents[cursor]
+        cuts.append(cursor)
+    return cuts[::-1]
 
 
 def paragraphs(runs, cuts):
@@ -90,12 +97,13 @@ def profile(parts, outline, sizes, genre=None):
         raise ValueError("未知稿件类型，请核对类型名称")
     exclude = {outline["title"], *outline["headings"], *outline["credits"], *outline["captions"],
                *(i for i, _ in outline["check"])}
-    counts, splits, review = dict.fromkeys("横竖方", 0), {}, []
+    counts, splits, review, ratios = dict.fromkeys("横竖方", 0), {}, [], {}
     for i, part in enumerate(parts, 1):
         if part.get("file"):
             size = sizes.get(Path(part["file"]))
             if size:
                 w, h = size
+                ratios[i] = round(w/h, 4)
                 counts["横" if w > h else "方" if w == h else "竖"] += 1
         elif i not in exclude and len(part.get("text", "")) > 150:
             cuts = [] if genre == "节日推文" else split_points(part)
@@ -103,11 +111,15 @@ def profile(parts, outline, sizes, genre=None):
                 splits[i] = cuts
             if any(b-a > 150 for a, b in zip([0, *cuts], [*cuts, len(part["text"])])):
                 review.append(i)
-    return dict(genre=genre, style=STYLES[genre][1], photos=counts, splits=splits, long=review)
+    return dict(genre=genre, style=STYLES[genre][1], photos=counts, splits=splits, long=review,
+                ratios=ratios)
 
 
-def auto_pairs(parts, outline, breaks, selected, photo_tags):
-    """Review tags from the existing contact sheet, e.g. {3:'单图', 4:'交流', 5:'交流'}."""
+SOLO = {"合影", "单图", "主图", "海报", "截图", "全景", "远景", "证书", "二维码", "大合照",
+        "主肖像", "全家福", "大合影", "合照", "奖状", "流程图", "长图", "时间表", "通栏", "封面"}
+
+
+def photo_context(parts, outline, selected, photo_tags):
     images = set(outline["images"])
     if not isinstance(photo_tags, dict) or any(
             type(i) is not int or i not in images or not isinstance(tag, str)
@@ -120,26 +132,54 @@ def auto_pairs(parts, outline, breaks, selected, photo_tags):
             i -= 1
             excluded.add(i)
     # Optional scene/shot notation comes from reviewing the existing contact sheet.
-    solo = {"合影", "单图", "主图", "海报", "截图", "全景", "远景", "证书", "二维码", "大合照", "主肖像"}
-    scenes = {}
+    scenes, shots = {}, {}
     for i, tag in photo_tags.items():
         scene, sep, shot = tag.partition("/")
         if sep and (not scene.strip() or not shot.strip() or "/" in shot):
             raise ValueError("照片标注请用场景/景别")
-        if scene.strip() in solo or shot.strip() in solo:
+        if scene.strip() in SOLO or shot.strip() in SOLO:
             excluded.add(i)
         scenes[i] = scene.strip()
+        if sep:
+            shots[i] = shot.strip()
+    return scenes, shots, excluded
+
+
+def auto_pairs(parts, outline, breaks, selected, photo_tags):
+    """Maximize disjoint pairs, then prefer complementary shots and similar ratios."""
+    scenes, shots, excluded = photo_context(parts, outline, selected, photo_tags)
     # In these genres only pair explicitly matched scenes.
     strict = outline["layout"]["genre"] in SINGLE_FIRST
-    result = []
+    ratios = outline["layout"].get("ratios", {})
+    weights = {}
     for a, b in outline["neighbors"]:
-        if a in excluded or b in excluded or b in breaks or result and a == result[-1][1]:
+        if a in excluded or b in excluded or b in breaks:
             continue
         if scenes.get(a) != scenes.get(b) or strict and a not in scenes:
             continue
-        if parts[a-1]["file"] != parts[b-1]["file"]:
-            result.append((a, b))
-    return result
+        if parts[a-1]["file"] == parts[b-1]["file"]:
+            continue
+        complement = a in shots and b in shots and shots[a] != shots[b]
+        error = abs(ratios[a]/ratios[b]-1) if a in ratios and b in ratios else 0
+        weights[b] = 10 * int(complement) - round(100*error)
+    best = [(0, 0)] * (len(parts)+1)
+    chosen = set()
+    for b in range(1, len(parts)+1):
+        best[b] = best[b-1]
+        if b in weights:
+            count, quality = best[b-2]
+            candidate = (count+1, quality+weights[b])
+            if candidate > best[b]:
+                best[b] = candidate
+                chosen.add(b)
+    result, b = [], len(parts)
+    while b:
+        if b in chosen:
+            result.append((b-1, b))
+            b -= 2
+        else:
+            b -= 1
+    return result[::-1]
 
 
 def template_brief(outline, rows):

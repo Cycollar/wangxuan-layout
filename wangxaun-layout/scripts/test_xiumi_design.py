@@ -16,6 +16,40 @@ def group(value):
 
 
 class DesignTests(TestCase):
+    def test_fallback_skips_wrong_heading_shape_and_preserves_outline(self):
+        parts = [text("01 开场"), {"text":"原稿正文。"}]
+        groups = [group("示例正文。"), {"slots":[], "candidates":{"headingCandidate":True}},
+                  group("小标题")]
+        outline = summarize(parts)[1]
+        p, d = arrange(parts, {"groups":groups}, outline, replace=(0,3))
+        self.assertEqual(d["heading"], 2)
+        self.assertEqual(d["rejected"], [{"group":1, "refs":[1], "code":"HEADING_SHAPE"}])
+        self.assertEqual(p["groups"], [(2,[1]),(0,[2])])
+        self.assertEqual(outline["headings"], [1])
+
+    def test_reading_width_and_heading_lengths(self):
+        parts = [text("01 走近实验室里的光学与电子信息世界"), {"text":"学术交流。"*130}]
+        groups = [dict(group("正文。"*20), design={"widthRatio":.46}),
+                  dict(group("正文。"*15), design={"widthRatio":.97}),
+                  {"slots":[{"kind":k} for k in ("image","text","image")],
+                   "candidates":{"headingCandidate":True}, "design":{"fontPx":20}},
+                  dict(group("小标题"), design={"fontPx":15,"widthRatio":1})]
+        _, d = arrange(parts, {"groups":groups}, summarize(parts)[1], replace=(0,4))
+        self.assertEqual((d["body"],d["heading"]), (1,3))
+        self.assertGreater(d["ranking"][0]["score"],d["ranking"][1]["score"])
+
+    @patch("xiumi_plan.photo_size", return_value=(800,600))
+    def test_standalone_only_when_unambiguous_and_not_award(self, size):
+        parts = [{"text":"新闻正文。"}, {"file":"明确的单图.jpg"}, {"text":"图后正文。"}]
+        image = {"slots":[{"kind":"image"}],"design":{"standaloneImage":True}}
+        groups = [group("正文样例。"), image]
+        p,d = arrange(parts, {"groups":groups}, summarize(parts)[1], replace=(0,2))
+        self.assertEqual(d["image_group"],1)
+        self.assertEqual(p["groups"],[(0,[1]),(1,[2]),(0,[3])])
+        for examples, genre in [(groups, "喜报"), (groups+[image], "学院新闻")]:
+            with self.assertRaises(ValueError):
+                arrange(parts, {"groups":examples}, summarize(parts,genre)[1], replace=(0,len(examples)))
+
     def test_palette_respects_unknown_and_dark(self):
         for bg in ("#111", "transparent", "rgba(0,0,0,0.5)", None):
             style = {"background":bg,"ink":"#204780"}
@@ -43,7 +77,8 @@ class DesignTests(TestCase):
         parts = [text("新闻"),text("01 开场"),{"text":"正文。"},text("02 交流"),
                  {"text":"交流。"},text("03 结束"),{"text":"结尾。"}]
         groups = [group("示例正文。"*10),group("小标题"),
-                  {"slots":[],"candidates":{"headingCandidate":True}}]
+                  {"slots":[{"kind":k} for k in ("image","text","image")],
+                   "candidates":{"headingCandidate":True}}]
         for compact,expected in [(True,1),(False,2)]:
             p, d = arrange(parts, {"groups":groups}, summarize(parts)[1], replace=(0,3),compact=compact)
             self.assertEqual(d["heading"],expected)

@@ -10,7 +10,7 @@ import re
 from time import monotonic
 
 from xiumi_runlog import append_entries, import_browser, now
-from xiumi_reader import capture_phone, scroll_reader, wait_reader
+from xiumi_reader import capture_reader
 
 STUDIO = "https://xiumi.us/studio/v5"
 BATCH = Path(__file__).with_name("xiumi_batch.js")
@@ -174,34 +174,7 @@ class Draft:
         return {"selected": len(paths), "library": library}
 
     def preview_shots(self, directory):
-        """Capture the already-open phone frame. Opening preview can trigger a save."""
-        self._guard()
-        frames = [f for f in self.page.frames if f.url.startswith("https://v.xiumius.cn/board/")]
-        if len(frames) != 1:
-            raise RuntimeError("PREVIEW_UNAVAILABLE 请检查秀米手机预览是否已打开")
-        frame = frames[0]
-        frame.locator("body").wait_for()
-        host = frame.frame_element()
-        host.scroll_into_view_if_needed(timeout=3500)
-        has_paper = frame.locator(".tn-reader-paper").count()
-        if has_paper:
-            wait_reader(frame)
-        width, height, y = frame.evaluate("() => [innerWidth, innerHeight, scrollY]")
-        if width > 600 or height < 200:
-            raise RuntimeError("请切换到手机预览并检查窗口大小")
-        paths = []
-        try:
-            for i in range(150):
-                self._guard()
-                scroll_reader(frame, i * int(height * 0.78), has_paper)
-                path = Path(directory) / f"phone-{i:03}.png"
-                capture_phone(self, host, path)
-                paths.append(path)
-                if frame.evaluate("() => scrollY + innerHeight >= document.scrollingElement.scrollHeight - 1"):
-                    return paths
-            raise RuntimeError("PREVIEW_INCOMPLETE 未到达末屏，请继续检查")
-        finally:
-            frame.evaluate("(y) => scrollTo(0, y)", y)
+        return capture_reader(self, directory)
 
 
 class Session:
@@ -241,13 +214,18 @@ class Session:
             json.dump(state, out, ensure_ascii=False)
         return path
 
-    def save(self, *, skip_own_recovery=False):
+    def save(self, *, skip_own_recovery=False, audited=None):
         """Explicit save only. A stale or ambiguous server version stops the click."""
+        from playwright.sync_api import TimeoutError as BrowserTimeout
+        if (self.cache / "save-attempt.json").exists():
+            raise RuntimeError("SAVE_ATTEMPTED 已尝试保存，请先用 recheck_save() 只读核对")
         if self.baseline is None:
             raise RuntimeError("请先用 begin 核对两页基线")
         expected = self.editor.state(snapshot=True)
         self.expected_file = self.backup("expected", expected)
         expected.pop("items")
+        if audited is not None and expected != audited:
+            raise RuntimeError("STALE_DRAFT 核验期间画布已变化，请重新核对")
         self.check._guard()
         try:
             self.check.navigate()
@@ -271,14 +249,41 @@ class Session:
         if self.check.state() != self.baseline or self.editor.state() != expected:
             raise RuntimeError("STALE_DRAFT 服务器或编辑页有变化，未点击保存")
         self.editor._guard()
+        # Record before dispatch. Even a timeout can mean the server accepted the save.
+        with (self.cache / "save-attempt.json").open("x", encoding="utf-8") as out:
+            json.dump({"expected": self.expected_file.name, "draft": expected["draft"]}, out)
         self.baseline = None
-        self.editor.page.locator(".btn-img.op-btn.save").click(timeout=5000)
-        self.editor.page.get_by_text("保存成功", exact=True).first.wait_for(timeout=10000)
+        try:
+            self.editor.page.locator(".btn-img.op-btn.save").click(timeout=5000)
+            self.editor.page.get_by_text("保存成功", exact=True).first.wait_for(timeout=10000)
+            self.expected_file.with_suffix(".receipt").touch()
+        except BrowserTimeout:
+            append_entries(self.log, [{"time": now(), "source": "agent", "stage": "receipt",
+                                       "status": "error", "code": "SAVE_TIMEOUT"}])
+        return self.recheck_save()
+
+    def recheck_save(self):
+        """Re-read the same server draft without another click, including after a restart."""
+        marker = self.cache / "save-attempt.json"
+        if not marker.is_file():
+            raise RuntimeError("NO_SAVE_RECORD 未找到本次保存记录")
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        if (draft_url(record["draft"]) != self.check.url or self.editor.url != self.check.url or
+                not re.fullmatch(r"expected-[0-9a-f]{8}\.json", record["expected"])):
+            raise RuntimeError("WRONG_DRAFT 保存记录与当前稿不一致")
+        self.expected_file = self.cache / record["expected"]
+        expected = json.loads(self.expected_file.read_text(encoding="utf-8"))
+        if expected.get("draft") != record["draft"]:
+            raise RuntimeError("WRONG_DRAFT 保存前备份与目标稿不一致")
+        expected.pop("items")
+        self.check._guard()
+        self.baseline = None
         self.check.navigate()
         actual = self.check.state(snapshot=True)
         self.reopened_file = self.backup("reopened", actual)
         actual.pop("items")
-        return {"expected": expected, "reopened": actual, "identical": expected == actual}
+        return {"expected": expected, "reopened": actual, "identical": expected == actual,
+                "receipt": self.expected_file.with_suffix(".receipt").is_file()}
 
 
 def shop_console(context, log):

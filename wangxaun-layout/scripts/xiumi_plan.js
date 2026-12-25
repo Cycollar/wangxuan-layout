@@ -12,7 +12,7 @@
     old.innerHTML = template;
     const sample = old.content.querySelector("p");
     const span = sample?.querySelector("span");
-    return value.paragraphs.map(({role, runs}, index) => {
+    return value.paragraphs.map(({role, runs, gap}, index) => {
       const p = document.createElement("p");
       if (sample) p.style.cssText = sample.style.cssText;
       if (span && span.textContent === sample.textContent) {
@@ -21,7 +21,7 @@
       }
       p.style.fontWeight = "normal";
       if (plan.polish) {
-        p.style.marginTop = index ? (role === "caption" ? "4px" : "12px") : "0px";
+        p.style.marginTop = index ? (gap ?? (role === "caption" ? 4 : 12)) + "px" : "0px";
         p.style.marginBottom = "0px";
         if (role === "heading") {
           p.style.textIndent = "0";
@@ -37,7 +37,12 @@
         p.style.textIndent = "0";
         // Use the surrounding body as the reference unless the template already
         // supplied a smaller dedicated caption size.
-        if (!p.style.fontSize || !plan.dedicatedCaption) p.style.fontSize = "0.9em";
+        const bodyPx = plan.rhythm?.bodyPx;
+        if (bodyPx) {
+          const dedicated = plan.dedicatedCaption && p.style.fontSize.endsWith("px") &&
+            parseFloat(p.style.fontSize) < bodyPx;
+          if (!dedicated) p.style.fontSize = Math.round(bodyPx * 9) / 10 + "px";
+        } else if (!p.style.fontSize || !plan.dedicatedCaption) p.style.fontSize = "0.9em";
         p.style.color = plan.captionColor || "#777";
         p.style.textAlign = "center";
       }
@@ -77,6 +82,20 @@
   const unwrap = node => shape(node, "layout/wrapper-flex", "col1") &&
     node.col1?.items?.length === 1 ? node.col1.items[0] : null;
 
+  function samePhotoSamples(items, indices) {
+    if (indices.length < 2) return false;
+    const signatures = new Set();
+    for (const i of indices) {
+      const item = items[i];
+      if (!photo(item) || item.img1.href || item.img1.link ||
+          Object.keys(item.img1).some(k => !["src","style","clipPosition"].includes(k))) return false;
+      // Only the image URL and volatile object identities may differ.
+      signatures.add(JSON.stringify({...item, img1:{...item.img1, src:null}},
+        (k,v) => ["_$uuid","$$hashKey"].includes(k) ? undefined : v));
+    }
+    return signatures.size === 1;
+  }
+
   function candidates(group) {
     if (single(group)) {
       const frameCandidates = {text:[], image:[], pair:[]};
@@ -85,7 +104,11 @@
         if (photo(item)) frameCandidates.image.push(i);
         if (twoCols(item)) frameCandidates.pair.push(i);
       });
-      if (frameCandidates.text.length) return {frameCandidates};
+      if (frameCandidates.text.length) {
+        if (samePhotoSamples(group.col1.items, frameCandidates.image))
+          return {frameCandidates, equivalentPhotos:true};
+        return {frameCandidates};
+      }
     }
     const row = unwrap(group);
     if (shape(row, "layout/row1-r1c3", "col1", "col2", "col3") &&
@@ -97,7 +120,7 @@
 
   function space(item, value, previous) {
     const role = v => v.paragraphs?.[0]?.role || v.kind;
-    const gap = !previous ? 0 : role(value) === "caption" ? 4 :
+    const gap = !previous ? 0 : value.gap !== undefined ? value.gap : role(value) === "caption" ? 4 :
       role(previous) === "caption" ? 16 : role(previous) === "body" && role(value) === "body" ? 12 :
       previous.kind !== "text" && value.kind !== "text" ? 8 : 14;
     Object.assign(item._comp.style ??= {}, {marginTop:gap+"px", marginBottom:"0px"});
@@ -176,8 +199,9 @@
         fitHeading(group, block);
         if (plan.polish?.compact) {
           const row = unwrap(group);
-          for (const side of [row.col1, row.col3]) side.style.width = "6%";
-          row.col2.style.width = "88%";
+          const width = plan.rhythm?.titleWidth || 88;
+          for (const side of [row.col1, row.col3]) side.style.width = (100-width)/2+"%";
+          row.col2.style.width = width+"%";
         }
       }
       return group;
@@ -200,6 +224,10 @@
       const item = XiumiBatch.cloneGroup(children[slot.itemPath.at(-1)]);
       require(item._comp?._$uuid, "FRAME_ITEM_INVALID");
       fill(item[slot.path.at(-1)], slot, value, slot === proto[2] ? {...plan, dedicatedCaption:true} : plan);
+      if (plan.rhythm && value.kind === "image" && photo(item)) {
+        item.img1.clipPosition = null;
+        Object.assign(item.img1.style ??= {}, {width:"100%", height:"auto"});
+      }
       if (plan.polish) space(item, value, block.slots[index-1]);
       return item;
     });
@@ -207,7 +235,7 @@
     return group;
   }
 
-  function design(group, slots) {
+  function design(group, slots, root) {
     const text = slots.filter(s => s.kind === "text").sort((a,b) => b.characters-a.characters)[0];
     const styles = [group._comp?.style];
     let obj = group;
@@ -228,7 +256,19 @@
     const background = get("backgroundImage") && get("backgroundImage") !== "none"
       ? null : paint?.backgroundColor || paint?.background;
     const line = String(border?.border || border?.borderLeft || "");
-    return {ink:get("color"), background, bordered:!!border && !/^(none|0px)/.test(line),
+    // Read a width only when a unique paragraph matches this text sample.
+    const matches = [...(root?.querySelectorAll("p") || [])].filter(el =>
+      el.textContent.trim() && el.textContent.trim() === p?.textContent.trim());
+    const para = matches.length === 1 && matches[0];
+    const fraction = para && root.clientWidth ? para.clientWidth/root.clientWidth : 0;
+    const metrics = fraction > 0 && fraction <= 1 ? {
+      widthRatio:Math.round(fraction*100)/100, fontPx:parseFloat(getComputedStyle(para).fontSize)
+    } : {};
+    return {...metrics, ink:get("color"), background, bordered:!!border && !/^(none|0px)/.test(line),
+      standaloneImage:photo(group) && !group.img1.clipPosition &&
+        !group.img1.href && !group.img1.link && !group.img1.style?.backgroundImage &&
+        ["", "auto"].includes(group.img1.style?.height || "") &&
+        ["", "100%"].includes(group.img1.style?.width || ""),
       border:border?.borderColor || line.match(/#[a-f0-9]{3,8}|rgb\([^)]+\)/i)?.[0],
       leading:leading >= 1.6 && leading <= 2.1 ? String(leading) : null,
       protected:!!sample.content.textContent.match(/微信公众号|终审[：:]|扫码关注|责编[：:]/) || slots.some(s => /微信公众号|终审[：:]|扫码关注|责编[：:]/.test(s.plain || "")),
@@ -238,7 +278,9 @@
   async function inventory() {
     const b = batch();
     const nodes = b.snapshot();
-    const groups = b.describe().map((g, i) => ({...g, candidates:candidates(nodes[i]), design:design(nodes[i], g.slots)}));
+    const roots = document.querySelectorAll(".tn-paper-document-root .tn-comp-top-level");
+    const groups = b.describe().map((g, i) => ({...g, candidates:candidates(nodes[i]),
+      design:design(nodes[i], g.slots, roots[i])}));
     return {fingerprint: await b.fingerprint(), groups};
   }
 
@@ -251,6 +293,20 @@
     require(start + count <= slots.length, "INVALID_RANGE");
     const groups = plan.blocks.map(block =>
       build(b.clone(block.source), slots[block.source].slots, block, plan));
+    if (plan.rhythm) {
+      // Keep the first outer edge and complex offsets used by layered decorations.
+      const simple = s => typeof s === "object" && !s.margin && !s.transform && !s.position &&
+        [s.marginTop, s.marginBottom].every(v => !v || /^(?:0|\d+(?:\.\d+)?px)$/.test(v));
+      const styles = groups.map(g => g._comp.style ??= {});
+      for (let i = 1; i < groups.length; i++) {
+        const gap = plan.blocks[i].slots.find(Boolean)?.gap;
+        if (gap === undefined || !simple(styles[i-1]) || !simple(styles[i])) continue;
+        styles[i-1].marginBottom = "0px";
+        styles[i].marginTop = gap+"px";
+      }
+      if (plan.rhythm.tail && start + count === slots.length && simple(styles.at(-1)))
+        styles.at(-1).marginBottom = plan.rhythm.tail+"px";
+    }
     // All groups are detached clones until the one guarded canvas update.
     const changes = b.apply(start, count, groups);
     applied = b;
@@ -261,6 +317,97 @@
     require(applied, "NOT_APPLIED");
     const result = applied.rollback();
     applied = undefined;
+    return result;
+  }
+
+  // Patch only reviewed native clones. No replacement HTML, source text or URLs from callers.
+  let lastRepair;
+  async function repair({fingerprint, changes, apply}) {
+    const b = batch();
+    require(eq(await b.fingerprint(),fingerprint), "STALE_DRAFT");
+    const descriptions = b.describe(), pending = new Map(), edits = [];
+    for (const {group,part,role,style} of changes) {
+      if (!pending.has(group)) pending.set(group,b.clone(group));
+      const copy=pending.get(group), cells=[];
+      for (const slot of descriptions[group].slots) {
+        const cell=at(copy,slot.path);
+        if (slot.kind==="image") cells.push({slot,cell});
+        else {
+          const tpl=document.createElement("template");
+          tpl.innerHTML=cell.text;
+          const paragraphs=tpl.content.querySelectorAll("p");
+          require(paragraphs.length && !tpl.content.querySelector("script,iframe,img"),"REPAIR_COMPLEX");
+          paragraphs.forEach((p,i)=>cells.push({slot,cell,p,tpl,i}));
+        }
+      }
+      const target=cells[part];
+      require(target && (role==="image") === (target.slot.kind==="image"),"REPAIR_LOCATION");
+      const {slot,p,tpl,cell,i}=target;
+      const item=slot.itemPath ? at(copy,slot.itemPath) : copy;
+      const set=(obj,key,v) => {
+        const old=obj[key] || "";
+        if (old===v) return;
+        obj[key]=v;
+        require(obj[key]!==old, "REPAIR_STYLE");
+        edits.push({group,part,key,before:old,after:obj[key]});
+      };
+      let editText=false;
+      for (const [name,value] of Object.entries(style)) {
+        if (name==="group_before" || name==="group_after" || name==="gap") {
+          require(Number.isInteger(value) && value>=0 && value<=48,"REPAIR_GAP");
+          const key=name==="group_after" ? "marginBottom" : "marginTop";
+          const component=name==="gap" ? item : copy;
+          if (name==="gap" && i>0) {
+            set(p.style,key,value+"px"); editText=true;
+          } else {
+            require(component?._comp && (name!=="gap" ||
+              cells.filter(c=>eq(c.slot.itemPath || [],slot.itemPath || []) && !c.i).length===1),
+              "REPAIR_SHARED_GAP");
+            const css=component._comp.style ??= {};
+            require(!css.transform && !css.position && !css.margin &&
+              (!css[key] || /^(?:0|\d+(?:\.\d+)?px)$/.test(css[key])),"REPAIR_OFFSET");
+            set(css,key,value+"px");
+          }
+        } else if (name==="heading_width") {
+          require(role==="heading" && candidates(copy).headingCandidate &&
+            [84,88,92].includes(value),"REPAIR_HEADING");
+          const row=unwrap(copy);
+          for (const side of [row.col1,row.col3]) set(side.style ??= {},"width",(100-value)/2+"%");
+          set(row.col2.style ??= {},"width",value+"%");
+        } else if (name==="natural") {
+          require(role==="image" && value===true && photo(item) && item.img1===cell, "REPAIR_IMAGE");
+          if (cell.clipPosition!=null) {
+            cell.clipPosition=null;
+            edits.push({group,part,key:"clipPosition",before:"crop",after:"natural"});
+          }
+          set(cell.style ??= {},"width","100%");
+          set(cell.style,"height","auto");
+        } else if (name==="wrap") {
+          require(p && ["heading","body"].includes(role) && ["balance","pretty","wrap"].includes(value),
+            "REPAIR_WRAP");
+          set(p.style,"textWrap",value); editText=true;
+        } else if (name==="caption_px" || name==="caption_color") {
+          require(role==="caption" && p && (name==="caption_px" ?
+            Number.isFinite(value) && value>=8 && value<=36 : /^#[0-9a-f]{6}$/i.test(value)),
+            "REPAIR_CAPTION");
+          set(p.style,name==="caption_px" ? "fontSize" : "color",name==="caption_px" ? value+"px" : value);
+          editText=true;
+        } else throw Error("REPAIR_UNKNOWN");
+      }
+      if (editText) cell.text=tpl.innerHTML;
+    }
+    require(edits.length,"REPAIR_NO_CHANGE");
+    if (apply===true) {
+      b.batch([...pending].map(([start,clone])=>({start,removeCount:1,groups:[clone]})));
+      lastRepair=b;
+    }
+    return {edits,groups:[...pending.keys()]};
+  }
+
+  function undoRepair() {
+    require(lastRepair,"NO_REPAIR");
+    const result=lastRepair.rollback();
+    lastRepair=undefined;
     return result;
   }
 
@@ -344,7 +491,7 @@
 
   let favorites;
   globalThis.XiumiPlan = Object.freeze({
-    inventory, compose, rollback,
+    inventory, compose, rollback, repair, undoRepair,
     footerStart: () => {
       favorites = mark();
       return favorites.check();

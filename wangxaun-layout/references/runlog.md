@@ -28,6 +28,7 @@ python -X utf8 scripts/xiumi_runlog.py note $log compose start
 | `metadata` | 标题、摘要和分享封面是否换成稿件信息，是否发现模板示例仍在。 |
 | `preview` | 手机预览是否打开，首屏、中段、末屏是否通过。查看 `widths.json` 里的标题行数及横向溢出，记录实际目检结果。采用外框版式时，记录图文是否同框、边线是否连续，以及漏框或断框的位置。 |
 | `save`、`reopen` | 分别记录保存前基线比对、保存回执，以及独立重开后的内容和图片情况。 |
+| `mcp_coverage`、`mcp_result` | 只在[已保存稿核对或小改](mcp.md)时记录。检查已定位、未定位、空白差异和画布额外项目，区分收到回执与独立读回。未核实的 `mcp-pending.json` 会阻止清理。 |
 
 微信快速转存按[条目进度](wechat-fast.md#条目进度)导入计时事件，复用 report 统计。转存微信时沿用同一份日志，单独转存也从 `start` 开始。先用 `wechat_login` 记录登录检查结果和目标账号，未通过时记录原因，恢复后追加复核结果。不要记录登录二维码、验证码或凭据。用 `wechat_target`、`wechat_paste`、`wechat_cover`、`wechat_save`、`wechat_reopen` 区分两端进度。记录账号、草稿编号、正文差异、图片加载与图序、封面来源、保存回执和重开结果。按[转存公众号草稿](wechat-draft.md)说明实看范围，不写登录参数、剪贴板全文或预览收件人。
 
