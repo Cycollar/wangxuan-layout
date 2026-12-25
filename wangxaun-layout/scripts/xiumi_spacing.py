@@ -36,7 +36,7 @@ def _gap(left, right, changed_scene):
     return 12
 
 
-def spacing(parts, outline, plan, photo_tags, breaks, *, paired, body_px, tail):
+def spacing(parts, outline, plan, photo_tags, breaks, *, body_px, tail):
     """Only numeric hints enter the compiled plan. Review cues stay local."""
     genre = outline["layout"]["genre"]
     scenes, _, protected = photo_context(parts, outline, plan["skip"], photo_tags)
@@ -78,7 +78,7 @@ def spacing(parts, outline, plan, photo_tags, breaks, *, paired, body_px, tail):
     # native prototype, so this planner never builds one by hiding or clipping pictures.
     run = []
     for i in [*ids, None]:
-        eligible = (roles.get(i) == "photo" and i not in paired and i not in protected
+        eligible = (roles.get(i) == "photo" and i not in protected
                     and i in scenes and ratios.get(i, 0) >= 1)
         if run and (not eligible or i in breaks or i != run[-1]+1 or scenes[i] != scenes[run[0]]
                     or abs(ratios[i]/ratios[run[0]]-1) > .06):

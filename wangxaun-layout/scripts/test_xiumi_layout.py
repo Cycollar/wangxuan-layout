@@ -15,6 +15,21 @@ def suggest(parts, **opts):
 
 
 class LayoutTests(unittest.TestCase):
+    @patch("xiumi_plan.photo_size", side_effect=[(4096,3072)]*2 + [(3271,2739),(3428,2200)])
+    def test_landscape_grid(self, size):
+        parts = [{"file": f"{i}.jpg"} for i in range(4)]
+        _, outline = summarize(parts)
+        def plan(**opts):
+            return propose(parts, {"groups": [{}]}, outline, body=0, replace=(0, 1),
+                           frame=(1, 0, 2), pairs="auto", **opts)
+        self.assertEqual(plan()["groups"], [(0, [(1, 2), (3, 4)])])
+        rows = make_plan(parts, **plan())["blocks"][0]["slots"]
+        self.assertEqual(rows[0]["leftWidth"], 50)
+        self.assertAlmostEqual(rows[1]["leftWidth"], 43.4, delta=0.1)
+        self.assertEqual(plan(photo_tags={1:"合影", 2:"领学", 3:"自述", 4:"自述"})["groups"],
+                         [(0, [1, 2, (3, 4)])])
+        self.assertEqual(size.call_count, 4)
+
     def test_genres_and_overrides(self):
         for title, genre in [
             ("喜报 | 荣获一等奖", "喜报"), ("报名通知", "活动预告"), ("人物专访", "人物采访"),

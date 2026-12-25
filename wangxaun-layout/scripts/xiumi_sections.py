@@ -203,6 +203,8 @@ def propose(parts, inventory, outline, *, body, replace, heading=None, intro=Non
             pending.append(paired.get(i, i))
     flush()
     result = dict(groups=groups, replace=replace, skip=selected, headings=heads, captions=caps)
+    if refs and pairs == "auto":
+        result["pair_ratios"] = outline["layout"].get("ratios", {})
     if frame is not None:
         result["frames"] = {body: frame}
     if flow is not None:

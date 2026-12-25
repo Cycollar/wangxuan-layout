@@ -74,7 +74,7 @@ class SpacingTests(unittest.TestCase):
         photos = [{"file":f"{i}.jpg"} for i in range(3)]
         tags = {i:"体验/近景" for i in range(1,4)}
         p,d,_ = sample(photos,"活动回顾",photo_tags=tags)
-        self.assertEqual(p["groups"],[(0,[1,2,3])])
+        self.assertEqual(p["groups"],[(0,[(1,2),3])])
         self.assertEqual(d["story"]["review"],[{"code":"ALBUM_OPTION","refs":[1,2,3]}])
         for items, opts in [(photos,{"breaks":[2]}), (photos,{"photo_tags":{1:"主图",2:"体验",3:"体验"}}),
                             (photos + [{"text":"图1 现场","captionSource":"word_style"}],{}),

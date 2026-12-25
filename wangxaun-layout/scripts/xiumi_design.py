@@ -240,7 +240,7 @@ def arrange(parts, inventory, outline, *, replace, photo_tags=None, breaks=(), s
     paired = {i for pair in actual for i in pair}
     story = {}
     if polish and rhythm:
-        plan["rhythm"], story = spacing(parts, outline, plan, photo_tags or {}, breaks, paired=paired,
+        plan["rhythm"], story = spacing(parts, outline, plan, photo_tags or {}, breaks,
                                         body_px=style.get("fontPx"), tail=sum(replace) == len(groups))
         if decorated and compact and units * (hstyle.get("fontPx") or 16) > 288*.88-4:
             plan["rhythm"]["titleWidth"] = 92

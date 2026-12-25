@@ -142,7 +142,7 @@ def catalog(groups):
 
 def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), flow=None,
               frames=None, fit_headings=None, line_height=None, caption_color=None, splits=None,
-              polish=None, rhythm=None):
+              polish=None, rhythm=None, pair_ratios=None):
     """Compile source references once. Image addresses are bound after receipt matching."""
     skip = skip or {}
     flow = flow or {}
@@ -224,7 +224,11 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
                 pair = [slot(i) for i in ref]
                 if any(s["kind"] != "image" for s in pair):
                     raise ValueError("双栏只能放两张已确认的图片")
-                slots.append({"kind": "pair", "images": pair})
+                row = {"kind": "pair", "images": pair}
+                if pair_ratios and all(pair_ratios.get(i) for i in ref):
+                    left, right = (pair_ratios[i] for i in ref)
+                    row["leftWidth"] = round(100 * left / (left + right), 2)
+                slots.append(row)
             else:
                 slots.append(slot(ref))
             if len(order) > offset and order[offset] in gaps:

@@ -12,7 +12,7 @@ STYLES = {
     "经验分享": (r"经验[帖贴谈]|经验分享|攻略|指南|备考心得|干货", "短节标题，长文宽栏，保留列表", "经验|攻略|指南|干货|目录"),
     "节日推文": (r"节日快乐|新年快乐|二十四节气|中秋佳节|元旦快乐|春节快乐", "主题插画单列，保留诗行", "节气|节日|祝福|佳节"),
     "活动回顾": (r"回顾|精彩瞬间|圆满落幕|花絮|现场直击|活动纪实", "现场组图，分节串联", "回顾|纪实|活动|花絮"),
-    "学院新闻": (r"学院|召开|举行|开展|座谈|调研|会议", "清晰分节，横图与合影通栏", "新闻|简报|会议|校园|活动"),
+    "学院新闻": (r"学院|召开|举行|开展|座谈|调研|会议", "清晰分节，现场组图与通栏合影", "新闻|简报|会议|校园|活动"),
 }
 SINGLE_FIRST = {"人物采访", "节日推文", "活动预告", "喜报"}
 PROTECTED = re.compile(r"^(?:[问答QA]\s*\d*\s*[：:]|[-•●◆]|[（(]?[一二三四五六七八九十\d]+[)）、.．]|图\s*\d)", re.I)
@@ -152,7 +152,13 @@ def auto_pairs(parts, outline, breaks, selected, photo_tags):
     strict = outline["layout"]["genre"] in SINGLE_FIRST
     ratios = outline["layout"].get("ratios", {})
     weights = {}
-    for a, b in outline["neighbors"]:
+    # Keep legacy portrait hints. Two consecutive rows form a four-photo grid.
+    candidates = set(outline["neighbors"])
+    for b, right in ratios.items():
+        left = ratios.get(b-1, 0)
+        if 1 <= min(left, right) and max(left, right) <= 1.9 and max(left, right) <= 1.4 * min(left, right):
+            candidates.add((b-1, b))
+    for a, b in candidates:
         if a in excluded or b in excluded or b in breaks:
             continue
         if scenes.get(a) != scenes.get(b) or strict and a not in scenes:
@@ -196,7 +202,7 @@ def template_brief(outline, rows):
     if layout["photos"]["横"]:
         needs.append(("大图|横图|通栏", "横图"))
     if layout["pairs"]:
-        needs.append(("双图|双栏|组图|多图|拼图", "组图"))
+        needs.append(("双图|双栏|组图|多图|拼图|四宫格|轮播", "组图"))
     if outline["captions"] or any("图注" in why for _, why in outline["check"]):
         needs.append(("图注|图说|图文", "图注"))
     if genre == "喜报":

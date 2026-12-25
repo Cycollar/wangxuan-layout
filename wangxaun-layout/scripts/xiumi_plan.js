@@ -150,7 +150,8 @@
         require(pair !== undefined && value.images.length === 2, "FRAME_PAIR_MISSING");
         item = clone(pair);
         [item.col1, item.col2].forEach((column, side) => {
-          Object.assign(column.style ??= {}, {width:"50%", paddingLeft:side ? "4px" : "0px",
+          const left = value.leftWidth ?? 50;
+          Object.assign(column.style ??= {}, {width:(side ? 100-left : left)+"%", paddingLeft:side ? "4px" : "0px",
             paddingRight:side ? "0px" : "4px"});
           column.items = [image(value.images[side])];
         });
