@@ -127,7 +127,7 @@ def photo_context(parts, outline, selected, photo_tags):
         raise ValueError("请按照片编号标注单图或场景")
     excluded = set(selected)
     captions = set(outline["captions"]) | {i for i, reason in outline["check"] if "图注" in reason}
-    for i in captions:
+    for i in captions.difference(outline.get("shared_captions", {})):
         while i > 1 and "file" in parts[i-2]:
             i -= 1
             excluded.add(i)
@@ -168,13 +168,19 @@ def auto_pairs(parts, outline, breaks, selected, photo_tags):
         complement = a in shots and b in shots and shots[a] != shots[b]
         error = abs(ratios[a]/ratios[b]-1) if a in ratios and b in ratios else 0
         weights[b] = 10 * int(complement) - round(100*error)
-    best = [(0, 0)] * (len(parts)+1)
+    # For equally good rows in a confirmed landscape scene with no shot
+    # preferences, keep its opening image full width when there is an odd one.
+    # Never prefer a lead over an extra pair or better matched proportions.
+    best = [(0, 0, 0)] * (len(parts)+1)
     chosen = set()
     for b in range(1, len(parts)+1):
         best[b] = best[b-1]
         if b in weights:
-            count, quality = best[b-2]
-            candidate = (count+1, quality+weights[b])
+            count, quality, leads = best[b-2]
+            start = b-1 not in weights and b+1 in weights
+            opening = (start and b in scenes and ratios.get(b, 0) >= 1 and
+                       not any(i in shots for i in (b-1,b,b+1)))
+            candidate = (count+1, quality+weights[b], leads-int(opening))
             if candidate > best[b]:
                 best[b] = candidate
                 chosen.add(b)
@@ -201,7 +207,10 @@ def template_brief(outline, rows):
         needs.append(("长文|简约|简洁|极简|阅读", "长文"))
     if layout["photos"]["横"]:
         needs.append(("大图|横图|通栏", "横图"))
-    if layout["pairs"]:
+    # A pending shared caption suppresses automatic pairing, not the need to
+    # look for a suitable template in the one allowed sheet.
+    photos = outline["images"]
+    if layout["pairs"] or any(b == a+1 for a, b in zip(photos, photos[1:])):
         needs.append(("双图|双栏|组图|多图|拼图|四宫格|轮播", "组图"))
     if outline["captions"] or any("图注" in why for _, why in outline["check"]):
         needs.append(("图注|图说|图文", "图注"))

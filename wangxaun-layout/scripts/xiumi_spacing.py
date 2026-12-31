@@ -94,6 +94,19 @@ def spacing(parts, outline, plan, photo_tags, breaks, *, body_px, tail):
             dense.append(i)
     if dense:
         review.append({"code":"LONG_BODY", "refs":dense})
+    # Count single photos across top-level image groups as well as inside frames.
+    album = {n for r in review if r["code"] == "ALBUM_OPTION" for n in r["refs"]}
+    column = []
+    ordered = [item for _, items in plan["groups"] for item in items]
+    for item in [*ordered, None]:
+        standalone = type(item) is int and roles[item] == "photo" and item not in protected
+        if column and (not standalone or item in breaks or item != column[-1]+1 or
+                       scenes.get(item) != scenes.get(column[-1])):
+            if len(column) >= 3 and not set(column) <= album:
+                review.append({"code":"PHOTO_COLUMN", "refs":column})
+            column = []
+        if standalone:
+            column.append(item)
     # A single modest bottom gap only when the replacement actually reaches the end.
     hints = {"gaps":gaps, "tail":12 if tail else None, "bodyPx":body_px}
     return hints, {"lead":lead, "closing":closing, "review":review}

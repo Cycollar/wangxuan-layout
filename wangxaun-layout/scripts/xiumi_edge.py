@@ -81,17 +81,21 @@ class Draft:
     def ready(self):
         self._guard()
         # A restoration dialog can hide the server version. Report it before reading.
-        self.page.wait_for_function("""() => {
-          const text = document.body.innerText;
-          return /账户未登录|请先登录|是否恢复/.test(text.slice(0, 250)) ||
-            (window.angular && document.querySelector('.tn-editing-desk') && document.querySelector('.tn-paper-document-root') &&
-             angular.element(document.querySelector('.tn-editing-desk')).scope()
-                ?.deskCtrl?.showData?.cubes?.length);
+        status = self.page.wait_for_function("""() => {
+          const text = document.body?.innerText.slice(0,250) || "";
+          if (text.includes("是否恢复")) return "recover";
+          if (/账户未登录|请先登录/.test(text)) return "login";
+          const desk = document.querySelector('.tn-editing-desk');
+          return window.angular && desk && document.querySelector('.tn-paper-document-root') &&
+             angular.element(desk).scope()?.deskCtrl?.showData?.cubes?.length && "ready";
         }""", timeout=20000)
-        text = self.page.locator("body").inner_text()[:250]
-        if "是否恢复" in text:
+        try:
+            state = status.json_value()
+        finally:
+            status.dispose()
+        if state == "recover":
             raise RuntimeError("RECOVERY_PROMPT 核对恢复提示的稿件和版本后再继续")
-        if "账户未登录" in text or "请先登录" in text:
+        if state == "login":
             raise RuntimeError("LOGIN_REQUIRED 请执行 login 并在独立 Edge 窗口登录秀米")
 
     def run(self, body):
@@ -184,12 +188,12 @@ class Draft:
 
 
 class Session:
-    def __init__(self, context, draft, log, *, created_page=None):
+    def __init__(self, context, draft, log, *, created_page=None, check_page=None):
         self.log = Path(log)
         self.cache = self.log.parent / "cache"
         self._created = created_page is not None
         self.editor = Draft(created_page or context.new_page(), draft, log)
-        self.check = Draft(context.new_page(), draft, log)
+        self.check = Draft(check_page or context.new_page(), draft, log)
         self.baseline = None
 
     def begin(self):
@@ -220,6 +224,11 @@ class Session:
             json.dump(state, out, ensure_ascii=False)
         return path
 
+    def _timing(self, stage, start, status="ok", **details):
+        append_entries(self.log, [{"time":now(), "source":"agent", "stage":stage,
+                                   "status":status, "elapsed_ms":round((monotonic()-start)*1000),
+                                   **details}])
+
     def save(self, *, skip_own_recovery=False, audited=None):
         """Explicit save only. A stale or ambiguous server version stops the click."""
         from playwright.sync_api import TimeoutError as BrowserTimeout
@@ -227,6 +236,7 @@ class Session:
             raise RuntimeError("SAVE_ATTEMPTED 已尝试保存，请先用 recheck_save() 只读核对")
         if self.baseline is None:
             raise RuntimeError("请先用 begin 核对两页基线")
+        start = monotonic()
         expected = self.editor.state(snapshot=True)
         self.expected_file = self.backup("expected", expected)
         expected.pop("items")
@@ -254,22 +264,26 @@ class Session:
             self.check.ready()
         if self.check.state() != self.baseline or self.editor.state() != expected:
             raise RuntimeError("STALE_DRAFT 服务器或编辑页有变化，未点击保存")
+        self._timing("save_baseline", start)
         self.editor._guard()
         # Record before dispatch. Even a timeout can mean the server accepted the save.
         with (self.cache / "save-attempt.json").open("x", encoding="utf-8") as out:
             json.dump({"expected": self.expected_file.name, "draft": expected["draft"]}, out)
         self.baseline = None
+        start = monotonic()
         try:
             self.editor.page.locator(".btn-img.op-btn.save").click(timeout=5000)
             self.editor.page.get_by_text("保存成功", exact=True).first.wait_for(timeout=10000)
             self.expected_file.with_suffix(".receipt").touch()
         except BrowserTimeout:
-            append_entries(self.log, [{"time": now(), "source": "agent", "stage": "receipt",
-                                       "status": "error", "code": "SAVE_TIMEOUT"}])
+            self._timing("receipt", start, "error", code="SAVE_TIMEOUT")
+        else:
+            self._timing("receipt", start)
         return self.recheck_save()
 
     def recheck_save(self):
         """Re-read the same server draft without another click, including after a restart."""
+        start = monotonic()
         marker = self.cache / "save-attempt.json"
         if not marker.is_file():
             raise RuntimeError("NO_SAVE_RECORD 未找到本次保存记录")
@@ -288,6 +302,7 @@ class Session:
         actual = self.check.state(snapshot=True)
         self.reopened_file = self.backup("reopened", actual)
         actual.pop("items")
+        self._timing("server_read", start)
         return {"expected": expected, "reopened": actual, "identical": expected == actual,
                 "receipt": self.expected_file.with_suffix(".receipt").is_file()}
 
@@ -319,6 +334,8 @@ def main():
     fast.add_argument("--log", type=Path, required=True)
     fast.add_argument("--draft")
     fast.add_argument("--docx", type=Path)
+    fast.add_argument("--auto-sheet", action="store_true",
+                      help="新稿读完 Word 后，稿型与当前用途标签唯一匹配时直接生成会员模板编号图")
     fast.add_argument("--visible", action="store_true")
     shop = commands.add_parser("shop", help="从秀米标签页选择会员模板并衔接排版")
     shop.add_argument("--log", type=Path, required=True)
@@ -342,6 +359,8 @@ def main():
         if args.log and (not args.log.is_file() or not (args.log.parent / "cache").is_dir()):
             raise ValueError("请提供本次 start 创建且尚未清理的日志")
         if args.action == "fast":
+            if args.auto_sheet and (args.draft or not args.docx):
+                parser.error("--auto-sheet 仅用于带 --docx 的新稿")
             from xiumi_fast import console
             console(args)
             return

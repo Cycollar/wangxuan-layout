@@ -13,14 +13,20 @@ def capture_phone(editor, host, path):
       const r = e.getBoundingClientRect();
       if (!e.isConnected || !r.width || !r.height || window.devicePixelRatio !== 1 ||
           window.visualViewport?.scale !== 1 || r.left < 0 || r.top < 0 ||
-          r.right > innerWidth || r.bottom > innerHeight) return null;
+          r.right >= innerWidth+1 || r.bottom >= innerHeight+1) return null;
+      // scrollIntoView rounds the outer scroll to integral CSS pixels. Include
+      // the last fractional row/column, but never accept a genuinely clipped frame.
       const x = Math.floor(r.left + scrollX), y = Math.floor(r.top + scrollY);
-      return {x,y,width:Math.ceil(r.right+scrollX)-x,height:Math.ceil(r.bottom+scrollY)-y,scale:1};
+      if (Math.ceil(r.right+scrollX)>document.scrollingElement.scrollWidth ||
+          Math.ceil(r.bottom+scrollY)>document.scrollingElement.scrollHeight) return null;
+      return {x,y,width:Math.ceil(r.right+scrollX)-x,height:Math.ceil(r.bottom+scrollY)-y,scale:1,
+              beyond:r.right>innerWidth || r.bottom>innerHeight};
     }""")
     if clip:
         try:
             png = b64decode(editor.cdp.send("Page.captureScreenshot", {
-                "format": "png", "optimizeForSpeed": True, "clip": clip})["data"])
+                "format":"png", "optimizeForSpeed":True, "captureBeyondViewport":clip.pop("beyond"),
+                "clip":clip})["data"])
             if (png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) >= 24 and
                     unpack(">II", png[16:24]) == (clip["width"], clip["height"])):
                 path.write_bytes(png)
@@ -84,15 +90,40 @@ def scroll_reader(frame, y, paper):
         wait_reader(frame)
 
 
+# Sample in the frame, including galleries whose width can change without moving
+# the page bottom. The handle belongs to one pass and never touches application state.
+LAYOUT = """() => {
+  const root=document.querySelector('.tn-reader-paper');
+  return [document.scrollingElement.scrollHeight, root?.querySelectorAll('img').length,
+    ...[...(root?.querySelectorAll('.tn-group-usage-horizontal')||[])].map(e=>
+      [e.scrollWidth,e.clientHeight,e.querySelectorAll('img').length])];
+}"""
+
+
+def watch_layout(frame):
+    """Overlap the initial stability window with captures on fully loaded pages only."""
+    return frame.evaluate_handle("""() => {
+      const measure = """ + LAYOUT + """;
+      const root = document.querySelector('.tn-reader-paper');
+      if (!root || root.querySelector('.on-transition,[data-src],img[loading=lazy],.tn-group-usage-horizontal') ||
+          [...root.querySelectorAll('img')].some(i=>!i.complete || !i.naturalWidth) ||
+          document.getAnimations().some(a=>a.playState==='running')) return null;
+      // A late text/image replacement can keep exactly the same page height.
+      // Keep observing until the final full stability window has elapsed.
+      let changed=false;
+      const observer=new MutationObserver(()=>{changed=true;});
+      observer.observe(root,{subtree:true,childList:true,characterData:true,attributes:true});
+      return {initial:measure(),dirty:()=>changed,finish(){
+        observer.disconnect();
+        return !changed && root===document.querySelector('.tn-reader-paper');
+      }};
+    }""")
+
+
 def settled_layout(frame):
     """The reader can expose text before mounting the gallery or calculating its height."""
     layout = frame.evaluate("""async () => {
-      const measure=()=>{
-        const root=document.querySelector('.tn-reader-paper');
-        return [document.scrollingElement.scrollHeight, root?.querySelectorAll('img').length,
-          ...[...(root?.querySelectorAll('.tn-group-usage-horizontal')||[])].map(e=>
-            [e.scrollWidth,e.clientHeight,e.querySelectorAll('img').length])];
-      };
+      const measure = """ + LAYOUT + """;
       let previous=measure(), since=performance.now();
       const until=since+4000;
       while (performance.now()<until) {
@@ -117,35 +148,60 @@ def capture_reader(editor, directory):
     if len(frames) != 1:
         raise RuntimeError("PREVIEW_UNAVAILABLE 请检查秀米手机预览是否已打开")
     frame = frames[0]
+    # Background Edge tabs throttle animation frames and layout timers.
+    if frame.evaluate("document.hidden"):
+        editor.page.bring_to_front()
     frame.locator("body").wait_for()
     host = frame.frame_element()
     host.scroll_into_view_if_needed(timeout=3500)
     has_paper = frame.locator(".tn-reader-paper").count()
     if has_paper:
         wait_reader(frame)
-    width, height, y = frame.evaluate("() => [innerWidth, innerHeight, scrollY]")
+    width, height, x, y = frame.evaluate("() => [innerWidth, innerHeight, scrollX, scrollY]")
     if width > 600 or height < 200:
         raise RuntimeError("请切换到手机预览并检查窗口大小")
     generated = set()
+    watch = None
     try:
         for attempt in range(3):
             paths = []
-            scroll_reader(frame, 0, has_paper)
-            start = settled_layout(frame) if has_paper else None
+            # wait_reader already verified the first viewport when opened at the
+            # origin. Only a real scroll needs the extra one or two paint frames.
+            if attempt or x or y or not has_paper:
+                scroll_reader(frame, 0, has_paper)
+            if has_paper and not attempt:
+                watch = watch_layout(frame)
+            start = watch.evaluate("w=>w?.initial") if watch else None
+            if has_paper and not start:
+                start = settled_layout(frame)
+                wait_reader(frame)
             shifted = False
             for i in range(150):
                 editor._guard()
-                scroll_reader(frame, i * int(height * 0.78), has_paper)
-                path = Path(directory) / f"phone-{i:03}.png"
-                capture_phone(editor, host, path)
-                paths.append(path)
-                generated.add(path)
-                total, bottom = frame.evaluate("() => [document.scrollingElement.scrollHeight, scrollY+innerHeight]")
-                if start and total != start[0]:
+                if i:
+                    scroll_reader(frame, i * int(height * 0.78), has_paper)
+                # After a reflow this pass cannot be used. Still visit the remaining
+                # viewports to load deferred images before restarting at the top.
+                if not shifted:
+                    path = Path(directory) / f"phone-{i:03}.png"
+                    capture_phone(editor, host, path)
+                    paths.append(path)
+                    generated.add(path)
+                total, bottom, dirty = frame.evaluate("""w => [
+                  document.scrollingElement.scrollHeight, scrollY+innerHeight, !!w?.dirty()
+                ]""", watch)
+                if start and (total != start[0] or dirty):
                     shifted = True
                 if bottom >= total - 1:
                     # A late gallery shifts earlier screens too. Discard the inconsistent pass.
-                    if start and (settled_layout(frame) != start or shifted):
+                    if start and not shifted:
+                        shifted = settled_layout(frame) != start
+                    if watch:
+                        stable = watch.evaluate("w=>!w || w.finish()")
+                        watch.dispose()
+                        watch = None
+                        shifted = shifted or not stable
+                    if shifted:
                         break
                     for obsolete in generated.difference(paths):
                         obsolete.unlink(missing_ok=True)
@@ -154,7 +210,10 @@ def capture_reader(editor, directory):
                 raise RuntimeError("PREVIEW_INCOMPLETE 未到达末屏，请继续检查")
         raise RuntimeError("PREVIEW_UNSTABLE 多次滚动后预览仍在重排，不能确认截图完整")
     finally:
-        frame.evaluate("(y) => scrollTo(0, y)", y)
+        if watch:
+            watch.evaluate("w=>w?.finish()")
+            watch.dispose()
+        frame.evaluate("([x,y])=>scrollTo({left:x,top:y,behavior:'instant'})", [x,y])
 
 
 def capture_albums(editor, directory):
@@ -250,7 +309,8 @@ def phone_widths(editor, headings, widths, captions=(), *, expected=(), evidence
             # Capture only distinct, locatable issues, with context above and below.
             focused = []
             priorities = ("LINE_COLLISION", "HEADING_ORPHAN", "FRAME_BREAK", "OUTSIDE", "OVERLAP",
-                          "PHOTO_CLIP", "PHOTO_STRETCH", "PHOTO_CROP", "BODY_ORPHAN", "HEADING_WRAP")
+                          "PAIR_WRAP", "PAIR_ORDER", "PAIR_ROWS", "PAIR_GAP", "PAIR_HEIGHT",
+                          "PHOTO_CLIP", "PHOTO_STRETCH", "PHOTO_CROP", "CAPTION_ORPHAN", "BODY_ORPHAN", "HEADING_WRAP")
             notes = sorted(row["visual"]["notes"], key=lambda n: priorities.index(n["code"])
                            if n["code"] in priorities else len(priorities))
             for note in notes:

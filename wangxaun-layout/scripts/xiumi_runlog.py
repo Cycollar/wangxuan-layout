@@ -102,6 +102,7 @@ def import_browser(log, incoming):
 def timing_report(log):
     """Summarize one job. Union overlapping method times and keep untimed gaps separate."""
     spans, calls, errors = [], [], Counter()
+    stages = {}
     with log.open(encoding="utf-8") as stream:
         for line in stream:
             event = json.loads(line)
@@ -115,12 +116,13 @@ def timing_report(log):
                 errors[(stage, event.get("code") or event.get("error") or "unknown")] += 1
             if type(duration) is int and duration >= 0:
                 calls.append({"stage":stage, "status":status, "ms":duration})
+                stages.setdefault(stage, []).append((end-duration,end))
             else:
                 duration = 0
             spans.append((end-duration, end, f"{stage}.{status}"))
     if not spans:
         raise ValueError("没有可统计的排版阶段")
-    start = cursor = min(s[1] for s in spans)
+    start = cursor = min(s[0] for s in spans)
     previous, gaps = "run.start", []
     for begin, end, label in sorted(spans):
         if begin > cursor:
@@ -131,7 +133,18 @@ def timing_report(log):
     def longest(rows):
         return sorted(rows, key=lambda r: r["ms"], reverse=True)[:5]
 
-    return {"wall_ms":cursor-start, "timed_ms":cursor-start-outside, "untimed_ms":outside,
+    def merged_ms(intervals):
+        elapsed, last = 0, start
+        for begin, end in sorted(intervals):
+            elapsed += max(0,end-max(last,begin))
+            last = max(last,end)
+        return elapsed
+
+    timed = cursor-start-outside
+    phone = merged_ms(stages.get("preview_capture", ()))
+    return {"wall_ms":cursor-start, "timed_ms":timed, "untimed_ms":outside,
+            "preview_ms":phone, "outside_preview_ms":timed-phone,
+            "stage_ms":{stage:merged_ms(intervals) for stage,intervals in stages.items()},
             "longest_calls":longest(calls), "longest_gaps":longest(gaps),
             "errors":[{"stage":s, "code":c, "count":n} for (s,c),n in errors.most_common()]}
 

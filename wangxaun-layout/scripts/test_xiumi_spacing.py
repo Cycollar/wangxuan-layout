@@ -82,12 +82,79 @@ class SpacingTests(unittest.TestCase):
             _,d,_ = sample(items,"活动回顾",**{"photo_tags":tags,**opts})
             self.assertFalse(d["story"]["review"])
 
+    @patch("xiumi_plan.photo_size", return_value=(1200,900))
+    def test_reviewed_shared_caption_keeps_grid_and_protected_shots(self,size):
+        photos = [{"file":f"{i}.jpg"} for i in range(4)]
+        parts = [*photos, {"text":"图1 现场","captionSource":"word_style"}, "图后正文。"]
+        opts = {"shared_captions":{5:[1,2,3,4]}}
+        self.assertEqual(sample(parts,"学院新闻")[1]["pairs"],[])
+        p,d,plan = sample(parts,"学院新闻",**opts)
+        self.assertEqual(p["groups"],[(0,[(1,2),(3,4),5,6])])
+        self.assertEqual(p["captions"],[5])
+        self.assertEqual(d["shared_captions"],opts["shared_captions"])
+        _,_,cap,body = plan["blocks"][0]["slots"]
+        self.assertEqual((cap["paragraphs"][0]["role"],cap["gap"],body["gap"]),("caption",4,16))
+        self.assertEqual(sample(parts,"学院新闻",photo_tags={1:"合影",2:"海报"},**opts)[1]["pairs"],[(3,4)])
+        self.assertEqual(sample(parts,"喜报",**opts)[1]["pairs"],[])
+        for bad in ({5:[3,4]}, {5:[2,1,3,4]}, {6:[1,2,3,4]}, {0:[1,2]}, {True:[1,2]}, [5]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "SHARED_CAPTION"):
+                sample(parts,"学院新闻",shared_captions=bad)
+        for conflict in ({"skip":{2:"另作封面"}},{"breaks":[3]},{"skip":{5:"移出"}},{"breaks":[5]}):
+            with self.assertRaisesRegex(ValueError,"SHARED_CAPTION"):
+                sample(parts,"学院新闻",**opts,**conflict)
+
     @patch("xiumi_plan.photo_size", side_effect=[(600,800),(622,800),(621,800)])
     def test_pair_quality_breaks_tie(self,size):
         parts = [{"file":f"{i}.jpg"} for i in range(3)]
         outline = summarize(parts)[1]
         self.assertEqual(auto_pairs(parts,outline,(),{},{}),[(2,3)])
         self.assertEqual(auto_pairs(parts,outline,(3,),{},{}),[(1,2)])
+
+    @patch("xiumi_plan.photo_size", return_value=(1200,900))
+    def test_odd_landscape_scene_keeps_opener_only_on_equal_quality(self,size):
+        parts = [{"file":f"p{i}.jpg"} for i in range(5)]
+        for n,expected in ((3,[1,(2,3)]),(4,[(1,2),(3,4)]),(5,[1,(2,3),(4,5)])):
+            tags = dict.fromkeys(range(1,n+1),"互动")
+            p,d,_ = sample(parts[:n],"活动回顾",photo_tags=tags)
+            self.assertEqual(p["groups"],[(0,expected)])
+        outline = summarize(parts[:3])[1]
+        outline["layout"]["ratios"][3] = 1.5
+        self.assertEqual(auto_pairs(parts[:3],outline,(),{},dict.fromkeys(range(1,4),"互动")),[(1,2)])
+
+    def test_long_narrow_and_repeated_frames_are_flagged_without_reordering(self):
+        parts = [{"text":"学院组织活动。"*26} for i in range(4)]
+        box = {"slots":[{"kind":"text","itemPath":["col1","items",0],"plain":"示例。"}],
+               "candidates":{"frameCandidates":{"text":[0],"image":[],"pair":[]}},
+               "design":{"bordered":True,"widthRatio":.65}}
+        p,d = arrange(parts,{"groups":[box]},summarize(parts)[1],replace=(0,1),breaks=(2,3,4))
+        self.assertEqual(p["groups"],[(0,[i]) for i in range(1,5)])
+        self.assertEqual([r["code"] for r in d["story"]["review"]],["NARROW_BODY","REPEATED_FRAME"])
+
+    @patch("xiumi_plan.photo_size", return_value=(1200,900))
+    def test_column_review_covers_standalone_groups_and_honors_breaks(self,size):
+        parts = [{"text":"报道。"}, *[{"file":f"{i}.jpg"} for i in range(3)]]
+        groups = [{"slots":[{"kind":"text","plain":"正文。"}]},
+                  {"slots":[{"kind":"image"}],"design":{"standaloneImage":True}}]
+        outline = summarize(parts)[1]
+        for opts, expected in (({},[{"code":"PHOTO_COLUMN","refs":[2,3,4]}]),
+                               ({"breaks":[3]},[]), ({"photo_tags":{2:"合影"}},[])):
+            _, d = arrange(parts,{"groups":groups},outline,replace=(0,2),**opts)
+            self.assertEqual(d["story"]["review"],expected)
+
+    def test_grid_aligns_only_small_gutter_drift_inside_one_scene(self):
+        photos = [{"file":f"{i}.jpg"} for i in range(4)]
+        def widths(last, **opts):
+            sizes=[(1200,900)]*3+[(last,900)]
+            with patch("xiumi_plan.photo_size",side_effect=sizes):
+                _,_,result=sample(photos,"活动回顾",**opts)
+            return [s["leftWidth"] for s in result["blocks"][0]["slots"]]
+        left,right=widths(1230)
+        self.assertEqual(left,right)
+        self.assertLessEqual(abs(left-50),.4)
+        for opts in ({"rhythm":False},{"polish":False},
+                     {"photo_tags":{1:"交流",2:"交流",3:"互动",4:"互动"}}):
+            self.assertEqual(widths(1230,**opts),[50,49.38])
+        self.assertEqual(widths(1500),[50,44.44])
 
     def test_sentence_balance_and_protection(self):
         def prose(*lengths):

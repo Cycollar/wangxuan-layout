@@ -55,7 +55,9 @@ Get-Content -LiteralPath $log -Encoding UTF8 -Tail 20
 python -B -X utf8 scripts/xiumi_runlog.py report $log
 ```
 
-`wall_ms` 是首末两条 Agent 记录间的时间。`timed_ms` 合并有耗时记录的重叠区间，建稿里包含的接入、传图和扫描只计一次。`untimed_ms` 包括读稿、判断、后台准备、等待回复和手动修复，不能直接当成可节省时间。先看 `errors` 中的重复错误，再看 `longest_calls` 和 `longest_gaps` 的前五项，结合实际操作确认原因。报告不输出稿件正文、图片路径或备注。
+`wall_ms` 从最早记录或可推算的调用开始算到末条 Agent 记录。`timed_ms` 合并有耗时记录的重叠区间，建稿里包含的接入、传图和扫描只计一次。`preview_ms` 统计手机预览采集，`outside_preview_ms` 是其余已计时部分。`untimed_ms` 包括判断、没有计时的准备、等待回复和手动修复，不能直接当作可节省时间。报告不输出稿件正文、图片路径或备注。
+
+先看 `errors`、`longest_calls` 和 `longest_gaps`。用 `stage_ms` 核对各环节，按阶段各自合并，**不同阶段可能重叠，不可求和**。启动读 Word 和生成编号图看 `read_word`，选款可同时跑 `cover_options`，`upload` 只计选择上传文件，`collect` 另计等待队列和匹配。保存分开看 `save_baseline`、`receipt` 和 `server_read`，分别是点击前核对、保存到回执、重新读取服务器稿件。旧日志没有这些字段时不要按耗时为零解读。
 
 ## 完成清理
 

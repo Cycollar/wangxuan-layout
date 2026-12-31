@@ -171,6 +171,29 @@ class PipeTests(unittest.TestCase):
         self.assertGreater(len(paths), 1)
         self.assertEqual(self.editor.page.frames[1].evaluate("scrollY"), 0)
 
+    def test_capture_fractional_last_row_matches_full_screenshot(self):
+        page = self.editor.page
+        page.set_viewport_size({"width":1280,"height":720})
+        self.editor.run("""const frame=document.createElement("iframe");
+          frame.src="https://v.xiumius.cn/board/fixture";
+          frame.style='position:absolute;left:100.0625px;top:36.0625px;width:375px;height:680px;border:2px solid red';
+          document.body.style.height="1200px";document.body.append(frame)""")
+        page.frame_locator("iframe").get_by_text("预览").wait_for()
+        host=page.locator("iframe").element_handle()
+        expected=host.screenshot()
+        page.evaluate("scrollTo(0,0)")
+        self.assertEqual(host.evaluate("e=>e.getBoundingClientRect().bottom-innerHeight"),.0625)
+        result = self.session.cache/"bottom.png"
+        with patch.object(host,"screenshot",side_effect=AssertionError("unnecessary fallback")):
+            capture_phone(self.editor,host,result)
+        with Image.open(result) as actual, Image.open(BytesIO(expected)) as original:
+            self.assertEqual(actual.size,original.size)
+            self.assertIsNone(ImageChops.difference(actual.convert("RGB"),original.convert("RGB")).getbbox())
+        host.evaluate("e=>e.style.top='42px'")
+        with patch.object(host,"screenshot",wraps=host.screenshot) as fallback:
+            capture_phone(self.editor,host,result)
+            fallback.assert_called_once()
+
     def test_capture_on_scrolled_page_and_fallback(self):
         self.editor.run("""const frame=document.createElement("iframe");
           frame.src="https://v.xiumius.cn/board/fixture";

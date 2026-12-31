@@ -45,6 +45,19 @@ def check_components(plan, inventory, groups):
             if any(index not in frame.get(kind, []) for kind, index in
                    zip(("text", "image", "pair"), block["frame"])):
                 fail("FRAME_SHAPE", "请核对单栏内的文字、单图和双图下标")
+            if "imageSource" in block:
+                donor = inventory["groups"][block["imageSource"]]
+                style = donor.get("design", {})
+                if (not style.get("standaloneImage") or style.get("protected") or
+                        candidates.get("unsafeImage") or candidates.get("unsafeFrame") or
+                        frame.get("image") or any(slot["kind"] != "text" for slot in slots) or
+                        [s["kind"] for s in donor["slots"]] != ["image"]):
+                    fail("IMAGE_SOURCE", "只可在纯文字框内借用已核实的独立单图")
+            if "pairSource" in block:
+                donor = inventory["groups"][block["pairSource"]]
+                if (not donor.get("candidates", {}).get("pairSource") or
+                        donor.get("design", {}).get("protected")):
+                    fail("PAIR_SOURCE", "仅可借用已确认范围内的原生静态双栏")
         elif block["flow"] is not None:
             ids = block["flow"]
             if (sorted(ids) != list(range(len(slots))) or
@@ -108,15 +121,18 @@ def brief(parts, width=26, *, sizes=None):
     return rows
 
 
-def photo_size(path):
-    """Use only the local image header and EXIF rotation to help plan single and paired photos."""
+def photo_size(path, *, orient=True):
+    """Read local dimensions, applying EXIF rotation when planning the article."""
     try:
         from PIL import Image
+    except ImportError:
+        return None
+    try:
         with Image.open(path) as im:
             w, h = im.size
-            if im.getexif().get(274) in (5, 6, 7, 8):
+            if orient and im.getexif().get(274) in (5, 6, 7, 8):
                 w, h = h, w
-    except (ImportError, OSError, ValueError, SyntaxError):
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
         return None
     return (w, h) if w and h else None
 
@@ -140,8 +156,26 @@ def catalog(groups):
     return list(rows.values())
 
 
+def _align_grid(slots):
+    """Share a gutter only for adjacent rows with nearly identical ideal widths."""
+    rows = []
+    for slot in [*slots, None]:
+        paired = slot and "leftWidth" in slot
+        if rows and (not paired or slot.get("gap") != 8):
+            widths = [r["leftWidth"] for r in rows]
+            # At 375px a 0.8 percentage point drift is about three pixels.
+            # Limit each correction to half that, leaving wider variations intact.
+            if len(rows) > 1 and max(widths)-min(widths) <= .8:
+                common = round((min(widths)+max(widths))/2, 2)
+                for row in rows:
+                    row["leftWidth"] = common
+            rows = []
+        if paired:
+            rows.append(slot)
+
+
 def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), flow=None,
-              frames=None, fit_headings=None, line_height=None, caption_color=None, splits=None,
+              frames=None, pair_sources=None, image_sources=None, fit_headings=None, line_height=None, caption_color=None, splits=None,
               polish=None, rhythm=None, pair_ratios=None):
     """Compile source references once. Image addresses are bound after receipt matching."""
     skip = skip or {}
@@ -156,6 +190,18 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
     if (len(replace) != 2 or any(type(i) is not int or i < 0 for i in replace)
             or not groups or not parts):
         raise ValueError("请明确替换范围 (起点, 移除数量)、来源及组件")
+    if pair_sources is None:
+        pair_sources = {}
+    scope = range(replace[0], sum(replace))
+    image_sources = {} if image_sources is None else image_sources
+    if not isinstance(image_sources, dict) or any(
+            type(k) is not int or type(v) is not int or k not in frames or k == v or
+            k not in scope or v not in scope for k, v in image_sources.items()):
+        raise PlanError("IMAGE_SOURCE", "单图来源和正文框都须在已确认的示例范围内")
+    if not isinstance(pair_sources, dict) or any(
+            type(k) is not int or type(v) is not int or k not in frames or k == v or
+            k not in scope or v not in scope for k, v in pair_sources.items()):
+        raise PlanError("PAIR_SOURCE", "双栏来源和正文框都须在已确认的示例范围内")
     ids = set(range(1, len(parts) + 1))
     if (not (set(skip) | set(captions) | set(headings)) <= ids or set(captions) & set(headings)
             or not all(isinstance(reason, str) and reason.strip() for reason in skip.values())):
@@ -215,11 +261,16 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
         if source in frames and (not isinstance(frame, (tuple, list)) or not 1 <= len(frame) <= 3
                 or any(type(i) is not int or i < 0 for i in frame) or len(set(frame)) != len(frame)):
             raise ValueError("请指定同框的文字、可选单图和双栏子组件下标")
+        if source in image_sources and len(frame) != 1:
+            raise PlanError("IMAGE_SOURCE", "框内已有图片原型，不能另借单图", group=source)
+        if source in pair_sources and len(frame) != (1 if source in image_sources else 2):
+            raise PlanError("PAIR_SOURCE", "请在框内双栏和借用双栏中选择一种", group=source)
         slots = []
         for ref in refs:
             offset = len(order)
             if isinstance(ref, tuple):
-                if not frame or len(frame) != 3 or len(ref) != 2 or any(type(x) is not int for x in ref):
+                if (not frame or len(frame) != 3 and source not in pair_sources or
+                        len(ref) != 2 or any(type(x) is not int for x in ref)):
                     raise ValueError("双图须指定同框双栏原型和两个原稿图片编号")
                 pair = [slot(i) for i in ref]
                 if any(s["kind"] != "image" for s in pair):
@@ -233,8 +284,11 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
                 slots.append(slot(ref))
             if len(order) > offset and order[offset] in gaps:
                 slots[-1]["gap"] = gaps[order[offset]]
-        if frame and (not slots or None in slots or len(frame) < 2 and any(s["kind"] != "text" for s in slots)):
+        if frame and (not slots or None in slots or len(frame) < 2 and source not in image_sources
+                      and any(s["kind"] != "text" for s in slots)):
             raise ValueError("同框内容不能为空，图片须指定相应原型")
+        if rhythm and frame and pair_ratios:
+            _align_grid(slots)
         prototypes = flow.get(source)
         if prototypes is not None and (len(prototypes) not in (2, 3) or
                 any(type(x) is not int or x < 0 for x in prototypes) or None in slots):
@@ -242,6 +296,10 @@ def make_plan(parts, groups, replace, *, skip=None, captions=(), headings=(), fl
         block = {"source": source, "slots": slots, "flow": prototypes}
         if frame:
             block["frame"] = list(frame)
+            if source in image_sources and any(s["kind"] != "text" for s in slots):
+                block["imageSource"] = image_sources[source]
+            if source in pair_sources and any(s["kind"] == "pair" for s in slots):
+                block["pairSource"] = pair_sources[source]
         if source in fit_headings:
             size = fit_headings[source]
             if (not isinstance(size, str) or not re.fullmatch(r"[1-9]\d*(?:\.\d+)?(?:px|%|em)", size)

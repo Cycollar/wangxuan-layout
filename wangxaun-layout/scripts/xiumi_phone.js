@@ -57,14 +57,15 @@ async ({headings=[], captions=[], expected=[]}) => {
     notes.push(issue);
   }
   if (missing) flag("UNMAPPED",0,missing);
-  const roles = new Map(), labels = new Set(captions.map(normalize));
+  const headingInfo = new Map(), labels = new Set(captions.map(normalize));
   cursor = 0;
   const lines = headings.map(text => {
     const i = keys.indexOf("T"+normalize(text),cursor);
     if (i < 0) return null;
     cursor = i+1;
-    roles.set(nodes[i],"heading");
-    return lineInfo(nodes[i]).lines;
+    const info=lineInfo(nodes[i]);
+    headingInfo.set(nodes[i],info);
+    return info.lines;
   });
   function lineInfo(p) {
     const range = document.createRange();
@@ -142,18 +143,23 @@ async ({headings=[], captions=[], expected=[]}) => {
     }
     return result;
   }
-  const frames = new Map(), body = [], captionsSeen = [], margins=[];
+  const frames = new Map(), pairs = new Map(), body = [], captionsSeen = [], margins=[];
   let previous=null, first=null, firstText=null, count=0, footer=false;
   for (const node of nodes) {
     const ref=matches.get(node), photo=node.tagName==="IMG";
     const text=photo ? "" : normalize(node.textContent);
     const r=node.getBoundingClientRect(), top=r.top+scrollY;
     if (!ref && photo && (r.width < innerWidth*.26 || r.height<48)) continue;
-    const role=photo ? "image" : ref?.role || roles.get(node) || (labels.has(text) ? "caption" : "body");
+    const role=photo ? "image" : ref?.role || (headingInfo.has(node) ? "heading" : labels.has(text) ? "caption" : "body");
     const signature = !ref && /^(?:华中科技大学光学与电子信息学院|微信公众号[：:]|终审[：:])/.test(text);
     if (signature && !missing && (!expected.length || count >= matches.size)) footer=true;
     count++;
     positions.set(count,{ref,top});
+    if (photo && Number.isInteger(ref?.pair)) {
+      const key=ref.group+"/"+ref.pair;
+      if (!pairs.has(key)) pairs.set(key,[]);
+      pairs.get(key).push({r,item:count});
+    }
     if (first===null) first=top;
     if (!photo && firstText===null) firstText=top;
     if (ref?.framed) {
@@ -165,10 +171,11 @@ async ({headings=[], captions=[], expected=[]}) => {
       if (role==="body" && (ref || text.length>=30)) body.push(ink(node));
       if (role==="body" && text.length>=20) margins.push({item:count,delta:r.left-(innerWidth-r.right)});
       if (role==="body" && r.height>innerHeight*.7 && text.length>100) flag("DENSE_TEXT",count,r.height);
-      if (role==="heading" || role==="body" && text.length>=10 && !node.querySelector("br")) {
-        const info=lineInfo(node);
+      const flowing = role==="caption" || role==="body" && text.length>=10;
+      if (role==="heading" || flowing && !node.querySelector("br")) {
+        const info=headingInfo.get(node) || lineInfo(node);
         if (info.collision) flag("LINE_COLLISION",count,info.collision,info.at);
-        if (info.orphan) flag(role==="heading" ? "HEADING_ORPHAN" : "BODY_ORPHAN",count,1,info.y);
+        if (info.orphan) flag(role.toUpperCase()+"_ORPHAN",count,1,info.y);
         else if (role==="heading" && info.lines>1) flag("HEADING_WRAP",count,info.lines);
       }
     }
@@ -208,6 +215,26 @@ async ({headings=[], captions=[], expected=[]}) => {
     }
     previous={role,top,bottom:r.bottom+scrollY,footer,left:r.left,right:r.right};
   }
+  // Check only the two sides of a planned row, both uniquely matched to the source.
+  // Consecutive single images, heading decorations and gallery slides are not pairs.
+  let pairRows=0, lastRow;
+  for (const members of pairs.values()) {
+    if (members.length!==2) continue;
+    const [{r:a,item:first},{r:b,item:second}]=members, {ref}=positions.get(first);
+    pairRows++;
+    const height=Math.min(a.height,b.height), top=Math.min(a.top,b.top);
+    const shift=Math.abs((a.top+a.bottom-b.top-b.bottom)/2);
+    if (shift>Math.max(5,height*.1)) flag("PAIR_WRAP",second,shift);
+    else if (b.left<a.left) flag("PAIR_ORDER",second,b.left-a.left);
+    else {
+      const gap=b.left-a.right, diff=Math.abs(a.height-b.height);
+      if (gap<2 || gap>20) flag("PAIR_GAP",second,gap);
+      if (diff>Math.max(4,height*.05)) flag("PAIR_HEIGHT",second,diff);
+    }
+    if (lastRow && lastRow.group===ref.group && lastRow.part+2===ref.pair && top<lastRow.bottom-2)
+      flag("PAIR_ROWS",first,top-lastRow.bottom);
+    lastRow={group:ref.group,part:ref.pair,bottom:Math.max(a.bottom,b.bottom)};
+  }
   for (const members of frames.values()) {
     let complete=false, partial=false;
     for (let n=members[0].node.parentElement; n && n!==root; n=n.parentElement) {
@@ -244,6 +271,6 @@ async ({headings=[], captions=[], expected=[]}) => {
   if (firstText!==null && firstText>=innerHeight) flag("LATE_TEXT",1,firstText,firstText);
   const overflow=Math.max(0,document.documentElement.scrollWidth-innerWidth);
   return {width:innerWidth,height:innerHeight,overflow,lines,
-    visual:{count,total,notes,matched:matches.size,missing,frames:frames.size,albums:albums.length},
+    visual:{count,total,notes,matched:matches.size,missing,frames:frames.size,pairRows,albums:albums.length},
     check:!!overflow || lines.some(n=>n!==1) || total>0};
 }

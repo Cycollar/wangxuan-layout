@@ -23,6 +23,9 @@
       if (plan.polish) {
         p.style.marginTop = index ? (gap ?? (role === "caption" ? 4 : 12)) + "px" : "0px";
         p.style.marginBottom = "0px";
+        // Native wrapping keeps selectable text and adapts to the actual viewport.
+        if (role === "body") p.style.textWrap = "pretty";
+        if (role === "caption") p.style.textWrap = "balance";
         if (role === "heading") {
           p.style.textIndent = "0";
           p.style.textWrap = "balance";
@@ -43,7 +46,8 @@
             parseFloat(p.style.fontSize) < bodyPx;
           if (!dedicated) p.style.fontSize = Math.round(bodyPx * 9) / 10 + "px";
         } else if (!p.style.fontSize || !plan.dedicatedCaption) p.style.fontSize = "0.9em";
-        p.style.color = plan.captionColor || "#777";
+        // #777 falls just below 4.5:1 on white. Explicit and palette colors win.
+        p.style.color = plan.captionColor || (plan.polish ? "#707070" : "#777");
         p.style.textAlign = "center";
       }
       for (const run of runs) {
@@ -82,32 +86,95 @@
   const unwrap = node => shape(node, "layout/wrapper-flex", "col1") &&
     node.col1?.items?.length === 1 ? node.col1.items[0] : null;
 
-  function samePhotoSamples(items, indices) {
-    if (indices.length < 2) return false;
-    const signatures = new Set();
-    for (const i of indices) {
-      const item = items[i];
-      if (!photo(item) || item.img1.href || item.img1.link ||
-          Object.keys(item.img1).some(k => !["src","style","clipPosition"].includes(k))) return false;
-      // Only the image URL and volatile object identities may differ.
-      signatures.add(JSON.stringify({...item, img1:{...item.img1, src:null}},
-        (k,v) => ["_$uuid","$$hashKey"].includes(k) ? undefined : v));
+  // Reuse only a single editable photo, never an entire column of mixed content.
+  const available = node => node && !node.href && !node.link && !node._comp?.link && !node._comp?.href &&
+    !node._comp?.$$tnEditingAttr?.locked && !node._comp?.$$tnEditingAttr?.hidden &&
+    !node.action && !node._comp?.action;
+  const plain = node => available(node) &&
+    (!node._comp?.pose?.position || node._comp.pose.position === "static") &&
+    (!node.constraint?.childLayout || node.constraint.childLayout === "static");
+
+  function photoLeaf(item) {
+    for (let depth=0; depth<=3 && plain(item); depth++) {
+      if (photo(item)) {
+        if (plain(item.img1) && Object.keys(item.img1).every(k =>
+          ["type","src","style","clipPosition","constraint","canPopup"].includes(k))) return item;
+        break;
+      }
+      if (!(single(item) || unwrap(item)) || !plain(item.col1) || item.col1.items.length !== 1) break;
+      item = item.col1.items[0];
     }
-    return signatures.size === 1;
+    return null;
+  }
+
+  const pairRow = item => twoCols(item) && plain(item) && plain(item.col1) && plain(item.col2);
+  // Only the native row and column structure survives. Sample offsets, art and text
+  // must not follow a pair of new images into the article.
+  function pairShell(item) {
+    const comp = {...item._comp, style:{display:"flex",flexDirection:"row",flexWrap:"nowrap"}};
+    if (comp.pose) {
+      comp.pose = {...comp.pose};
+      delete comp.pose.zIndex;
+    }
+    const column = c => ({...c, items:[], style:{flex:"0 0 auto", minWidth:"0px",
+      boxSizing:"border-box", verticalAlign:"middle", alignSelf:"center"}});
+    return {...item, _comp:comp, col1:column(item.col1), col2:column(item.col2)};
+  }
+
+  function equivalent(samples) {
+    const signature = item => JSON.stringify(item,
+      (k,v) => ["_$uuid","$$hashKey"].includes(k) ? undefined : v);
+    return samples.length > 1 && new Set(samples.map(signature)).size === 1;
+  }
+
+  function sideHeading(group, slots) {
+    const row = unwrap(group);
+    if (!row || !plain(group) || !plain(group.col1) || !pairRow(row) ||
+        row.col2.items.length !== 1 || !textNode(row.col2.items[0]) ||
+        !/^(?:[6-9]\d(?:\.\d+)?|100)%$/.test(row.col2.style?.width || "") ||
+        slots.length !== 3 || slots[2].kind !== "text" ||
+        !slots.slice(0,2).every(s => {
+          if (s.kind !== "image" || s.path[3] !== "col1") return false;
+          let node = group;
+          return s.path.every(key => available(node = node[key]));
+        })) return false;
+    const label = row.col2.items[0], sample = document.createElement("template");
+    sample.innerHTML = label.txt1.text;
+    return plain(label) && plain(label.txt1) && label.txt1.style?.textAlign === "center" &&
+      slots[2].characters > 0 && slots[2].characters <= 42 && !/[。！？]/.test(slots[2].plain) &&
+      !sample.content.querySelector("a,img") && !!sample.content.querySelector("strong,b");
+  }
+
+  function donorRow(group, side) {
+    if (side) return unwrap(group);
+    if (pairRow(group) && [group.col1,group.col2].every(c =>
+        c.items.length === 1 && photoLeaf(c.items[0]))) return group;
+    return null;
   }
 
   function candidates(group) {
     if (single(group)) {
+      if (!plain(group) || !plain(group.col1)) return {unsafeFrame:true};
       const frameCandidates = {text:[], image:[], pair:[]};
+      const info = {frameCandidates}, samples = [], shells = [], nested = [];
       group.col1.items.forEach((item, i) => {
-        if (textNode(item)) frameCandidates.text.push(i);
-        if (photo(item)) frameCandidates.image.push(i);
-        if (twoCols(item)) frameCandidates.pair.push(i);
+        if (textNode(item) && plain(item) && plain(item.txt1)) frameCandidates.text.push(i);
+        const leaf = photoLeaf(item);
+        if (leaf) {
+          frameCandidates.image.push(i);
+          if (leaf !== item) nested.push(i);
+          samples.push({...leaf, img1:{...leaf.img1, src:null}});
+        } else if (photo(item)) info.unsafeImage = true;
+        if (pairRow(item)) {
+          frameCandidates.pair.push(i);
+          shells.push(pairShell(item));
+        }
       });
       if (frameCandidates.text.length) {
-        if (samePhotoSamples(group.col1.items, frameCandidates.image))
-          return {frameCandidates, equivalentPhotos:true};
-        return {frameCandidates};
+        if (nested.length) info.nestedImages = nested;
+        if (equivalent(samples)) info.equivalentPhotos = true;
+        if (equivalent(shells)) info.equivalentPairs = true;
+        return info;
       }
     }
     const row = unwrap(group);
@@ -126,7 +193,7 @@
     Object.assign(item._comp.style ??= {}, {marginTop:gap+"px", marginBottom:"0px"});
   }
 
-  function frameBody(group, block, plan) {
+  function frameBody(group, block, plan, donor, borrowedPhoto) {
     const allowed = candidates(group).frameCandidates;
     const [t, i, pair] = block.frame;
     require(allowed?.text.includes(t) && (i === undefined || allowed.image.includes(i)) &&
@@ -134,8 +201,8 @@
     const original = group.col1.items;
     const clone = index => XiumiBatch.cloneGroup(original[index]);
     const image = value => {
-      require(i !== undefined, "FRAME_IMAGE_MISSING");
-      const item = clone(i);
+      require(i !== undefined || borrowedPhoto, "FRAME_IMAGE_MISSING");
+      const item = XiumiBatch.cloneGroup(borrowedPhoto || photoLeaf(original[i]));
       fill(item.img1, {kind:"image"}, value, plan);
       item.img1.clipPosition = null;
       item.img1.style = {width:"100%", height:"auto", borderRadius:item.img1.style?.borderRadius || "0px"};
@@ -147,11 +214,11 @@
     for (const value of block.slots) {
       let item;
       if (value.kind === "pair") {
-        require(pair !== undefined && value.images.length === 2, "FRAME_PAIR_MISSING");
-        item = clone(pair);
+        require((pair !== undefined || donor) && value.images.length === 2, "FRAME_PAIR_MISSING");
+        item = XiumiBatch.cloneGroup(pairShell(donor || original[pair]));
         [item.col1, item.col2].forEach((column, side) => {
           const left = value.leftWidth ?? 50;
-          Object.assign(column.style ??= {}, {width:(side ? 100-left : left)+"%", paddingLeft:side ? "4px" : "0px",
+          Object.assign(column.style, {width:(side ? 100-left : left)+"%", paddingLeft:side ? "4px" : "0px",
             paddingRight:side ? "0px" : "4px"});
           column.items = [image(value.images[side])];
         });
@@ -191,8 +258,8 @@
     label.text = root.innerHTML;
   }
 
-  function build(group, slots, block, plan) {
-    if (block.frame) return frameBody(group, block, plan);
+  function build(group, slots, block, plan, donor, borrowedPhoto) {
+    if (block.frame) return frameBody(group, block, plan, donor, borrowedPhoto);
     if (!block.flow) {
       require(slots.length === block.slots.length, "SLOT_COUNT");
       slots.forEach((slot, i) => fill(at(group, slot.path), slot, block.slots[i], plan));
@@ -236,6 +303,12 @@
     return group;
   }
 
+  function standaloneImage(group) {
+    return photo(group) && photoLeaf(group) === group && !group.img1.clipPosition &&
+      !group.img1.style?.backgroundImage && ["", "auto"].includes(group.img1.style?.height || "") &&
+      ["", "100%"].includes(group.img1.style?.width || "");
+  }
+
   function design(group, slots, root) {
     const text = slots.filter(s => s.kind === "text").sort((a,b) => b.characters-a.characters)[0];
     const styles = [group._comp?.style];
@@ -266,10 +339,7 @@
       widthRatio:Math.round(fraction*100)/100, fontPx:parseFloat(getComputedStyle(para).fontSize)
     } : {};
     return {...metrics, ink:get("color"), background, bordered:!!border && !/^(none|0px)/.test(line),
-      standaloneImage:photo(group) && !group.img1.clipPosition &&
-        !group.img1.href && !group.img1.link && !group.img1.style?.backgroundImage &&
-        ["", "auto"].includes(group.img1.style?.height || "") &&
-        ["", "100%"].includes(group.img1.style?.width || ""),
+      standaloneImage:standaloneImage(group),
       border:border?.borderColor || line.match(/#[a-f0-9]{3,8}|rgb\([^)]+\)/i)?.[0],
       leading:leading >= 1.6 && leading <= 2.1 ? String(leading) : null,
       protected:!!sample.content.textContent.match(/微信公众号|终审[：:]|扫码关注|责编[：:]/) || slots.some(s => /微信公众号|终审[：:]|扫码关注|责编[：:]/.test(s.plain || "")),
@@ -280,8 +350,13 @@
     const b = batch();
     const nodes = b.snapshot();
     const roots = document.querySelectorAll(".tn-paper-document-root .tn-comp-top-level");
-    const groups = b.describe().map((g, i) => ({...g, candidates:candidates(nodes[i]),
-      design:design(nodes[i], g.slots, roots[i])}));
+    const groups = b.describe().map((g, i) => {
+      const options = candidates(nodes[i]), style = design(nodes[i], g.slots, roots[i]);
+      if (sideHeading(nodes[i], g.slots)) options.sideHeading = true;
+      if (!style.protected && donorRow(nodes[i], options.sideHeading)) options.pairSource = true;
+      if (options.pairSource || options.nestedImages || options.equivalentPairs) style.review = true;
+      return {...g, candidates:options, design:style};
+    });
     return {fingerprint: await b.fingerprint(), groups};
   }
 
@@ -292,8 +367,26 @@
     const slots = b.describe();
     const [start, count] = plan.replace;
     require(start + count <= slots.length, "INVALID_RANGE");
-    const groups = plan.blocks.map(block =>
-      build(b.clone(block.source), slots[block.source].slots, block, plan));
+    const groups = plan.blocks.map(block => {
+      let donor, borrowedPhoto;
+      const pic = block.imageSource;
+      if (pic !== undefined) {
+        require(Number.isInteger(pic) && block.frame?.length === 1 && pic !== block.source &&
+          [pic,block.source].every(i => i >= start && i < start+count) &&
+          slots[block.source].slots.every(s=>s.kind==="text"), "IMAGE_SOURCE");
+        borrowedPhoto = b.clone(pic);
+        require(standaloneImage(borrowedPhoto), "IMAGE_SOURCE");
+      }
+      const source = block.pairSource;
+      if (source !== undefined) {
+        require(Number.isInteger(source) && block.frame?.length === (borrowedPhoto ? 1 : 2) && source !== block.source &&
+          [source,block.source].every(i => i >= start && i < start+count), "PAIR_SOURCE");
+        const sample = b.clone(source);
+        donor = donorRow(sample, sideHeading(sample, slots[source].slots));
+        require(donor, "PAIR_SOURCE");
+      }
+      return build(b.clone(block.source), slots[block.source].slots, block, plan, donor, borrowedPhoto);
+    });
     if (plan.rhythm) {
       // Keep the first outer edge and complex offsets used by layered decorations.
       const simple = s => typeof s === "object" && !s.margin && !s.transform && !s.position &&
@@ -384,7 +477,7 @@
           set(cell.style ??= {},"width","100%");
           set(cell.style,"height","auto");
         } else if (name==="wrap") {
-          require(p && ["heading","body"].includes(role) && ["balance","pretty","wrap"].includes(value),
+          require(p && ["heading","body","caption"].includes(role) && ["balance","pretty","wrap"].includes(value),
             "REPAIR_WRAP");
           set(p.style,"textWrap",value); editText=true;
         } else if (name==="caption_px" || name==="caption_color") {

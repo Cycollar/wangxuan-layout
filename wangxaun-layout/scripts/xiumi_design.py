@@ -5,7 +5,7 @@ import unicodedata
 
 from xiumi_layout import auto_pairs
 from xiumi_plan import PlanError, sibling_slots
-from xiumi_sections import propose
+from xiumi_sections import propose, reviewed_captions
 from xiumi_spacing import spacing
 
 FOOTER = re.compile(r"排版\s*[|｜：:]|终审\s*[|｜：:]|微信公众号|长按识别|扫码关注|责编\s*[|｜：:]")
@@ -102,6 +102,7 @@ def _flow(slots):
 def _options(groups, indices, images, pair_wanted, framed):
     bodies, heads, singles, rejected = [], [], [], []
     photos = [i for i in indices if groups[i].get("design", {}).get("standaloneImage")]
+    donors = [i for i in indices if groups[i].get("candidates", {}).get("pairSource")]
     for i in indices:
         g = groups[i]
         slots = g["slots"]
@@ -110,14 +111,20 @@ def _options(groups, indices, images, pair_wanted, framed):
         frame = c.get("frameCandidates")
         if info.get("protected") or any(FOOTER.search(s.get("plain", "")) for s in slots):
             raise PlanError("PROTECTED_GROUP", "可能含落款或名片，请缩小替换范围", group=i)
+        if c.get("unsafeFrame"):
+            rejected.append({"group": i, "code": "FRAME_SHAPE"})
+            continue
         if c.get("headingCandidate"):
             heads.append((i, True, 0))
+            continue
+        if c.get("sideHeading"):
+            heads.append((i, False, 1))
             continue
         if len(slots) == 1 and slots[0]["kind"] == "text":
             slot = slots[0]
             sample = slot.get("plain", "")
             length = slot.get("characters", len(sample))
-            if length <= 42 and not CAPTION.search(sample) and not re.search(r"[。！？]", sample):
+            if 0 < length <= 42 and not CAPTION.search(sample) and not re.search(r"[。！？]", sample):
                 heads.append((i, False, int(bool(TITLE.search(sample)))))
             if not framed and not CAPTION.search(sample) and not TITLE.search(sample):
                 if not images:
@@ -127,23 +134,35 @@ def _options(groups, indices, images, pair_wanted, framed):
         if framed and not info.get("bordered"):
             rejected.append({"group": i, "code": "BORDER_REQUIRED"})
             continue
-        if frame and frame["text"] and (not images or frame["image"]):
+        if images and c.get("unsafeImage"):
+            rejected.append({"group": i, "code": "AMBIGUOUS_IMAGE"})
+            continue
+        borrow = bool(frame and images and not frame["image"] and len(photos) == 1 and
+                      all(s["kind"] == "text" for s in slots))
+        if frame and frame["text"] and (not images or frame["image"] or borrow):
             # Equivalent native prototypes were compared in the browser without their URLs.
             text_slots = {s["itemPath"][-1]: s for s in slots if s["kind"] == "text"
                           and len(s.get("itemPath", [])) == 3}
             choices = [k for k in frame["text"] if k in text_slots and
-                       not CAPTION.search(text_slots[k].get("plain", ""))]
-            if not choices or images and len(frame["image"]) != 1 and not c.get("equivalentPhotos"):
+                       not CAPTION.search(text_slots[k].get("plain", "")) and
+                       not (borrow and TITLE.search(text_slots[k].get("plain", "")))]
+            if not choices or images and not borrow and len(frame["image"]) != 1 and not c.get("equivalentPhotos"):
                 rejected.append({"group": i, "code": "FRAME_TEXT" if not choices else "AMBIGUOUS_IMAGE"})
                 continue
             t = max(choices, key=lambda k: text_slots[k].get("characters", 0))
             ids = [t]
-            if images:
+            if images and not borrow:
                 ids.append(frame["image"][0])
-            if pair_wanted and len(frame["pair"]) == 1:
+            options = {}
+            if borrow:
+                options["image_source"] = photos[0]
+            if pair_wanted and not borrow and (len(frame["pair"]) == 1 or c.get("equivalentPairs")):
                 ids.append(frame["pair"][0])
-            score = 80 + 60*(len(ids) == 3) + min(40, text_slots[t].get("characters", 0))
-            bodies.append((score, i, {"frame": tuple(ids)}))
+            elif pair_wanted and (borrow or not frame["pair"]) and len(donors) == 1:
+                options["pair_source"] = donors[0]
+            bonus = 60 if len(ids) == 3 else 45 if "pair_source" in options else 0
+            score = (55 if borrow else 80) + bonus + min(40, text_slots[t].get("characters", 0))
+            bodies.append((score, i, {"frame": tuple(ids), **options}))
         elif (flow := _flow(slots)):
             bodies.append((70, i, {"flow": flow}))
         elif images and len(slots) > 1:
@@ -160,7 +179,7 @@ def _head_score(head, groups, units, compact, repeat):
     return (not risk, cue if compact and repeat else decorated, decorated, cue, width)
 
 
-def arrange(parts, inventory, outline, *, replace, photo_tags=None, breaks=(), skip=None,
+def arrange(parts, inventory, outline, *, replace, photo_tags=None, breaks=(), skip=None, shared_captions=None,
             split=True, polish=True, compact=True, line_height=None, caption_color=None, rhythm=True):
     """Return ordinary stage arguments and a local explanation. Never infer replacement scope."""
     if not parts or not inventory or not outline:
@@ -172,6 +191,7 @@ def arrange(parts, inventory, outline, *, replace, photo_tags=None, breaks=(), s
         raise PlanError("INVALID_RANGE", "请限定已确认可替换的模板示例范围")
     indices = range(replace[0], sum(replace))
     breaks = tuple(breaks)
+    outline = reviewed_captions(parts, outline, shared_captions, breaks, skip)
     photos = [i for i in outline["images"] if i not in (skip or {})]
     pairs = auto_pairs(parts, outline, breaks, skip or {}, photo_tags or {})
     framed = outline["layout"]["genre"] == "喜报"
@@ -218,7 +238,8 @@ def arrange(parts, inventory, outline, *, replace, photo_tags=None, breaks=(), s
                                line_height=leading, caption_color=caption_color or colors.get("caption"),
                                validate=True)
             except PlanError as exc:
-                if exc.code not in {"HEADING_SHAPE", "FRAME_SHAPE", "SLOT_MISMATCH", "FLOW_PATH", "FLOW_SLOTS"}:
+                if exc.code not in {"HEADING_SHAPE", "FRAME_SHAPE", "SLOT_MISMATCH", "FLOW_PATH", "FLOW_SLOTS",
+                                    "IMAGE_SOURCE", "PAIR_SOURCE"}:
                     raise
                 rejected.append({"code": exc.code, **exc.context})
                 failed = exc
@@ -236,6 +257,8 @@ def arrange(parts, inventory, outline, *, replace, photo_tags=None, breaks=(), s
     if polish:
         plan["polish"] = {"heading": colors.get("heading"), "compact": bool(compact)}
     used = {source for source, _ in plan["groups"]}
+    used.update(plan.get("pair_sources", {}).values())
+    used.update(plan.get("image_sources", {}).values())
     actual = [item for _, items in plan["groups"] for item in items if isinstance(item, tuple)]
     paired = {i for pair in actual for i in pair}
     story = {}
@@ -245,7 +268,14 @@ def arrange(parts, inventory, outline, *, replace, photo_tags=None, breaks=(), s
         if decorated and compact and units * (hstyle.get("fontPx") or 16) > 288*.88-4:
             plan["rhythm"]["titleWidth"] = 92
             story["wideHeading"] = True
+        if long and style.get("widthRatio", 1) < .75:
+            story["review"].append({"code":"NARROW_BODY", "group":body})
+        frames = [n+replace[0] for n,(source, _) in enumerate(plan["groups"]) if source == body]
+        if len(frames) >= 4 and style.get("bordered"):
+            story["review"].append({"code":"REPEATED_FRAME", "groups":frames})
     report = {"body": body, **options, "palette": colors, "pairs": actual,
+              "shared_captions": outline.get("shared_captions", {}),
+              "unpaired": [pair for pair in pairs if pair not in actual],
               "story": story,
               "ranking": [{"group": row[1], "score": rank(row)} for row in bodies[:5]],
               "rejected": rejected,

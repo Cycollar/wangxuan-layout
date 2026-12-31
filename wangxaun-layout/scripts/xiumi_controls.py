@@ -1,5 +1,7 @@
 """UI controls in the active Xiumi sidebar. Never use a positional favorite or a guessed URL."""
 
+from base64 import b64decode
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -26,22 +28,80 @@ IMAGE_KEY = """value => {
 }"""
 
 
-def card_identity(png):
-    """Compare the rendered art with the two known references, ignoring the toolbar edge."""
-    from PIL import Image, ImageChops, ImageStat
+def _thumb(im):
+    return im.convert("RGB").resize((48, 27)).crop((1, 2, 47, 26))
 
-    def thumbnail(im):
-        return im.convert("RGB").resize((48, 27)).crop((1, 2, 47, 26))
 
-    with Image.open(BytesIO(png)) as im:
-        sample = thumbnail(im)
+@lru_cache(maxsize=1)
+def _references(stamp):
+    from PIL import Image
+
     with Image.open(REFERENCE) as ref:
-        scores = {}
-        for name, y in CARDS.items():
-            expected = thumbnail(ref.crop((42, y, 529, y + 271)))
-            scores[name] = sum(ImageStat.Stat(ImageChops.difference(expected, sample)).mean) / 3
+        return {name:_thumb(ref.crop((42, y, 529, y + 271))) for name, y in CARDS.items()}
+
+
+def _identify(im):
+    from PIL import ImageChops, ImageStat
+
+    sample = _thumb(im)
+    scores = {name:sum(ImageStat.Stat(ImageChops.difference(expected, sample)).mean) / 3
+              for name, expected in _references(REFERENCE.stat().st_mtime_ns).items()}
     first, second = sorted(scores, key=scores.get)
     return first if scores[first] < 8 and scores[second] - scores[first] > 9 else None
+
+
+def card_identity(png):
+    """Compare the rendered art with the two known references, ignoring the toolbar edge."""
+    from PIL import Image
+
+    with Image.open(BytesIO(png)) as im:
+        return _identify(im)
+
+
+def _visible_art(editor, cards):
+    """Read visible candidates from a single frame. No screenshot leaves memory."""
+    from PIL import Image
+    from playwright.sync_api import Error
+
+    geometry = """els => {
+      const key = %s;
+      if (devicePixelRatio!==1 || visualViewport?.scale!==1) return [];
+      const boxes=[];
+      for (const [index,e] of els.entries()) {
+        const images=e.querySelectorAll('img');
+        if (images.length!==1) continue;
+        const img=images[0], r=img.getBoundingClientRect();
+        const ratio=img.naturalWidth/img.naturalHeight;
+        if (!img.complete || !(ratio>1.74 && ratio<1.86) || !r.width || !r.height ||
+            r.x<0 || r.y<0 || r.right>innerWidth || r.bottom>innerHeight ||
+            document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)!==img) continue;
+        const original=angular.element(e).scope().fg?.data?.slices?.[0]?.img1?.src;
+        if (!original || key(original)!==key(img.src)) continue;
+        boxes.push({index,src:new URL(original,location.href).href,shown:img.src,x:Math.floor(r.left+scrollX),y:Math.floor(r.top+scrollY),
+          right:Math.ceil(r.right+scrollX),bottom:Math.ceil(r.bottom+scrollY)});
+      }
+      return boxes;
+    }""" % IMAGE_KEY
+    editor._guard()
+    boxes = cards.evaluate_all(geometry)
+    if not boxes:
+        return {}
+    x, y = min(b["x"] for b in boxes), min(b["y"] for b in boxes)
+    w, h = max(b["right"] for b in boxes)-x, max(b["bottom"] for b in boxes)-y
+    try:
+        png = editor.cdp.send("Page.captureScreenshot", {"format":"png", "optimizeForSpeed":True,
+            "clip":{"x":x,"y":y,"width":w,"height":h,"scale":1}})["data"]
+        editor._guard()
+        if boxes != cards.evaluate_all(geometry):
+            return {}
+        with Image.open(BytesIO(b64decode(png))) as im:
+            if im.size != (w,h):
+                return {}
+            return {(b["index"],b["src"]):_identify(im.crop((
+                    b["x"]-x,b["y"]-y,b["right"]-x,b["bottom"]-y))) for b in boxes}
+    except (Error, OSError, ValueError):
+        editor._guard()
+        return {}
 
 
 def unique(locator, label):
@@ -131,9 +191,10 @@ class Controls:
         title_box = unique(self.page.locator(TITLE), "标题")
         desc_box = unique(self.page.locator(DESC), "摘要")
         if cover_url:
-            self._tab("我的图库")
             tiles = self.page.locator(GALLERY)
-            tiles.first.wait_for(timeout=5000)
+            if not tiles.count():
+                self._tab("我的图库")
+                tiles.first.wait_for(timeout=5000)
             indices = tiles.evaluate_all("""(els,url) => {
               const key = %s;
               return els.flatMap((e,i) => key(angular.element(e).scope().img.target_uri)===key(url) ? [i] : []);
@@ -181,9 +242,18 @@ class Controls:
           if (pieces?.length !== 1) return null;
           const item = pieces[0], img = e.querySelector('img');
           const src = item.img1?.src && new URL(item.img1.src,location.href);
+          // Exclude already decoded non-card shapes in one pass. Unloaded and
+          // composite favorites still use the individual visibility/decode checks.
+          if (src && !item.txt1 && img?.complete && img.naturalHeight &&
+              e.querySelectorAll('img').length===1) {
+            const ratio=img.naturalWidth/img.naturalHeight;
+            if (!(ratio>1.74 && ratio<1.86)) return null;
+          }
           return {text: item.txt1?.text && e.innerText.replace(/\s/g,''),
                   src: src && img && new URL(img.src).pathname===src.pathname ? src.href : null};
         })""")
+        art = _visible_art(self.editor, cards) if any(
+            row and row.get("src") and row["src"] not in self.known_art for row in info) else {}
         for i, row in enumerate(info):
             if not row:
                 continue
@@ -192,6 +262,8 @@ class Controls:
             if all(key in text for key in (SCHOOL, "排版", "审核", "终审", "微信公众号")):
                 kind = "学院落款"
             elif url:
+                if url not in self.known_art and art.get((i,url)):
+                    self.known_art[url] = art[i,url]
                 if url not in self.known_art:
                     image = node.locator("img:visible")
                     if image.count() != 1:

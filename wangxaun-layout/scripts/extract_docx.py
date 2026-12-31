@@ -1,6 +1,8 @@
 """Extract ordered Word body text and referenced pictures for Xiumi layout."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from shutil import copyfileobj
 import json
 import posixpath
 import re
@@ -199,8 +201,18 @@ def extract(source, output):
                     warnings.append(note)
 
         output.mkdir(parents=True, exist_ok=False)
-        for archive_path, filename in assets.items():
-            (output / filename).write_bytes(archive.read(archive_path))
+        # Filenames and occurrence order are assigned above. Only independent
+        # member streams run concurrently; a failed CRC must prevent the manifest.
+        def copy_asset(entry):
+            archive_path, filename = entry
+            with archive.open(archive_path) as src, (output / filename).open("xb") as dst:
+                copyfileobj(src, dst, length=1024*1024)
+
+        if len(assets) > 1:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(copy_asset, assets.items()))
+        elif assets:
+            copy_asset(next(iter(assets.items())))
         manifest = {"paragraphs": paragraphs, "images": images, "warnings": warnings}
         (output / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"

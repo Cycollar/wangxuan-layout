@@ -14,18 +14,22 @@ async (groups, {start, rows, lineHeight}) => {
     new Promise(resolve => setTimeout(resolve, 4000))]);
 
   function read(p) {
+    let ink;
     const runs = [];
     const walk = node => {
       if (node.nodeType === Node.TEXT_NODE || node.nodeName === "BR") {
         const el = node.parentElement;
         const text = node.nodeName === "BR" ? "\n" : node.textContent;
-        const bold = +getComputedStyle(el).fontWeight >= 600;
+        const css = getComputedStyle(el);
+        const bold = +css.fontWeight >= 600;
         const href = el.closest("a")?.getAttribute("href") || null;
+        if (!ink && text.trim() && !href)
+          ink = {size:parseFloat(css.fontSize), color:css.color};
         if (text) runs.push({text, bold, href});
       } else node.childNodes.forEach(walk);
     };
     walk(p);
-    return runs;
+    return {runs, ink};
   }
 
   function merged(runs) {
@@ -66,6 +70,9 @@ async (groups, {start, rows, lineHeight}) => {
     const nodes = [...group.querySelectorAll("p,img")].filter(e =>
       e.tagName !== "P" || !e.querySelector("img") || e.textContent.trim());
     if (nodes.length !== expected.length) note(issues, id, -1, "ITEM_COUNT");
+    // Compare against nearby body text inside this component, never a heading,
+    // hyperlink, template ornament or text from an unrelated frame.
+    const body = [], captions = [];
     expected.forEach((value, item) => {
       const e = nodes[item];
       const issue = code => note(issues, id, item, code);
@@ -79,7 +86,9 @@ async (groups, {start, rows, lineHeight}) => {
         return;
       }
       paragraphs++;
-      const runs = read(e), text = value.runs.map(r => r.text).join("");
+      const {runs, ink} = read(e), text = value.runs.map(r => r.text).join("");
+      if (ink && value.role === "body") body.push({item, ...ink});
+      if (ink && value.role === "caption") captions.push({item, ...ink});
       bold += value.runs.filter(r => r.bold).length;
       if (runs.map(r => r.text).join("") !== text) issue("TEXT");
       else if (merged(runs) !== merged(value.runs)) issue("BOLD_OR_LINK");
@@ -99,6 +108,14 @@ async (groups, {start, rows, lineHeight}) => {
         if (m.wrapRisk) note(warnings, id, item, "NARROW_HEADING");
       }
     });
+    let b = 0;
+    for (const cap of captions) {
+      if (!body.length) break;
+      while (b+1 < body.length && body[b+1].item <= cap.item) b++;
+      const reference = body[b];
+      if (cap.size >= reference.size) note(warnings, id, cap.item, "CAPTION_SIZE");
+      if (cap.color === reference.color) note(warnings, id, cap.item, "CAPTION_COLOR");
+    }
   });
   if (styles.size > 1) note(warnings, -1, -1, "BODY_STYLES");
   return {groups:selected.length, paragraphs, pictures, bold, bodyStyles:[...styles], headings, issues, warnings};

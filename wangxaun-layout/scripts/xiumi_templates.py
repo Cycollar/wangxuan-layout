@@ -36,6 +36,7 @@ class TemplateShop:
         self.outline = {}
         self.batch = []
         self.selected = None
+        self.preview_access = None
         self.filtered = False
         self.attempted = False
         self.context = context
@@ -224,6 +225,7 @@ class TemplateShop:
     def preview(self, number):
         card = self._card(number)
         self.selected = None
+        self.preview_access = None
         card.hover()
         card.locator(PREVIEW).click(timeout=4000)
         modal = self.page.locator(".modal:visible")
@@ -235,12 +237,22 @@ class TemplateShop:
         self.selected = number
         return self.batch[number - 1]["title"]
 
+    def _access(self):
+        """Read only the selected member preview's price, never the designer's prose."""
+        modal = self.page.locator(".modal:visible")
+        if not self.selected or modal.count() != 1:
+            return None
+        prices = modal.locator(".price:visible").all_inner_texts()
+        if len(prices) != 1:
+            return None
+        price = prices[0].strip()
+        if re.fullmatch(r"会员模板[，,]\s*可免费使用", price):
+            return "member"
+        if price == "已购买":
+            return "owned"
+
     def member_free(self):
-        price = self.page.locator(".modal:visible .price:visible")
-        if price.count() != 1:
-            return False
-        lines = price.inner_text().strip().splitlines()
-        return bool(lines and re.fullmatch(r"会员模板[，,]\s*可免费使用", lines[0].strip()))
+        return self._access() == "member"
 
     def pick(self, number):
         """One preview, with a picture and exact button labels for visual review."""
@@ -254,19 +266,27 @@ class TemplateShop:
         output = self.cache / "selected.png"
         self.page.screenshot(path=output, animations="disabled")
         controls = modal.locator('a:visible, button:visible, [role="button"]:visible').all_inner_texts()
-        return {"title": title, "preview": str(output), "memberFree": self.member_free(),
+        self.preview_access = self._access()
+        return {"title": title, "preview": str(output), "memberFree": self.preview_access == "member",
+                "access": self.preview_access or "unconfirmed",
                 "use": [t.strip() for t in controls if USE.fullmatch(t.strip())],
                 "login": any("登录" in t for t in controls)}
 
-    def create(self, button):
+    def create(self, button, *, prior_page=None):
         """Click one verified member-use control in the chosen preview or card."""
         from playwright.sync_api import TimeoutError as BrowserTimeout
         if self.creation.exists():
             raise RuntimeError("CREATE_ATTEMPTED 本次已有建稿记录，请只读查找，勿重复创建")
         if not self.selected:
             raise RuntimeError("请先打开选定会员模板的预览并确认可用")
+        if not USE.fullmatch(button):
+            raise ValueError("请核对会员使用入口，禁止购买、支付、兑换或开通会员")
+        if not self.preview_access or self.preview_access == "owned" and button != "另存给自己":
+            raise RuntimeError("MEMBER_UNCONFIRMED 请核对会员模板预览、权益和使用入口")
         # Snapshot just the visible edit IDs, never open any existing work.
-        self.existing = self._prior_links()
+        self.existing = self._prior_links(prior_page)
+        if prior_page is not None:
+            self.page.bring_to_front()
         card = self._card(self.selected)
         modal = self.page.locator(".modal:visible")
         scope = modal if modal.count() else card
@@ -275,16 +295,15 @@ class TemplateShop:
         elif (not self.preview_frame.evaluate("el => el.isConnected && el.getBoundingClientRect().width > 0")
               or self.preview_frame.get_attribute("src") != self.preview_src):
             raise RuntimeError("预览已切换，请重新核对会员模板")
-        if not USE.fullmatch(button):
-            raise ValueError("请核对会员使用入口，禁止购买、支付、兑换或开通会员")
-        if button == "另存给自己" and (scope is card or not self.member_free()):
-            raise RuntimeError("MEMBER_UNCONFIRMED 预览未明确显示会员可免费使用")
+        if (scope is card and button == "另存给自己" or
+                scope is modal and self._access() != self.preview_access):
+            raise RuntimeError("MEMBER_UNCONFIRMED 模板权益与预览不一致，未点击")
         # Inspect actionable controls, never the designer's free-form introduction.
         actions = scope.locator('a:visible, button:visible, .btn:visible, [role="button"]:visible')
         if any(re.search(r"支付|购买|兑换|米点|扣费|开通会员|续费|登录|[￥¥]", t)
                for t in actions.all_inner_texts()):
             raise RuntimeError("MEMBER_UNCONFIRMED 请核对登录状态及会员权益，未点击")
-        control = scope.get_by_text(button, exact=True).filter(visible=True)
+        control = actions.filter(has_text=re.compile(r"^\s*" + re.escape(button) + r"\s*$"))
         if control.count() != 1 or not control.is_enabled():
             raise RuntimeError("使用入口不唯一或不可用，请检查当前预览和会员权益")
         self.original_pages = set(self.context.pages)
@@ -308,6 +327,7 @@ class TemplateShop:
         return self.created()
 
     def _await_creation(self):
+        from playwright.sync_api import TimeoutError as BrowserTimeout
         until = monotonic() + CREATE_WAIT
         while monotonic() < until:
             if self.created_pages() or self.page.is_closed():
@@ -316,7 +336,15 @@ class TemplateShop:
             if receipt.count():
                 self._follow_receipt(receipt)
                 break
-            self.page.wait_for_timeout(100)
+            # A popup can arrive immediately after the click. Wake on it, while
+            # still polling boundedly for the site's alternative in-page receipt.
+            try:
+                # An about:blank popup can acquire its draft URL just after the
+                # page event. Sample a few early frames before longer waits.
+                delay = 32 if until - monotonic() > CREATE_WAIT - .32 else 100
+                self.context.wait_for_event("page", timeout=delay)
+            except BrowserTimeout:
+                pass
 
     @staticmethod
     def _edit_link(href):
@@ -336,9 +364,9 @@ class TemplateShop:
             raise RuntimeError("DRAFT_UNCONFIRMED 请核对我的图文页面和登录账号")
         return cards
 
-    def _prior_links(self):
+    def _prior_links(self, prior_page=None):
         from playwright.sync_api import Error as BrowserError
-        page = self.context.new_page()
+        page = prior_page or self.context.new_page()
         try:
             links = self._papers(page).evaluate_all("""cards => cards.flatMap(card =>
               [...card.querySelectorAll('a[href]')].map(a => a.href))""")
@@ -347,7 +375,8 @@ class TemplateShop:
             self._note("skipped", "建稿前作品列表不可用，仍须唯一回执或独立人工核对")
             return set()
         finally:
-            page.close()
+            if prior_page is None:
+                page.close()
 
     def find_created(self):
         """Read a possible candidate only. No editor open, upload, confirmation or retry."""
@@ -386,7 +415,13 @@ class TemplateShop:
             has_text=re.compile(r"^\s*" + re.escape(title) + r"\s*$"))).first.wait_for(timeout=6000)
         self.page.wait_for_function("() => !document.querySelector('.show-item.ng-enter,.show-item.ng-leave')",
                                     timeout=6000)
-        href = self._receipt_link(cards, title)
+        try:
+            href = self._receipt_link(cards, title)
+        except RuntimeError:
+            # A valid acknowledgement can precede the final date or edit link.
+            # Let create() do the same independent, read-only lookup as a timeout.
+            self._note("error", "另存回执已匹配，当前作品列表未确认唯一新稿，只读复查一次")
+            return
         if not self.created_pages():
             self.context.new_page().goto(href, wait_until="commit", timeout=15000)
         if [p.url for p in self.created_pages()] != [href]:

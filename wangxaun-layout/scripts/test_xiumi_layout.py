@@ -106,3 +106,15 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(rows, expected)
         self.assertEqual(size.call_count, 3)
         self.assertEqual(template_brief({}, rows), {})
+
+    @patch("xiumi_plan.photo_size", return_value=(1200,900))
+    def test_group_hint_precedes_caption_confirmation_but_does_not_pair(self, size):
+        parts = [{"file":f"p{i}.jpg"} for i in range(4)]
+        caption = {"text":"图1 活动现场","captionSource":"word_style"}
+        outline = summarize([*parts,caption], "活动回顾")[1]
+        hints = template_brief(outline, [{"title":"校园回顾 四宫格"}])
+        self.assertEqual(hints["titleHints"], {"1":["题材","组图"]})
+        self.assertIn("图注", hints["needs"])
+        self.assertFalse(outline["layout"]["pairs"])
+        separate = summarize([parts[0],caption,parts[1]], "活动回顾")[1]
+        self.assertNotIn("组图",template_brief(separate,[])["needs"])

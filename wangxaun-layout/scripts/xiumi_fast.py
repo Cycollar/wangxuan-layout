@@ -9,17 +9,18 @@ import re
 from time import monotonic
 
 from xiumi_assets import match_assets
-from xiumi_controls import Controls, IMAGE_KEY, TOP
+from xiumi_controls import CARDS, Controls, IMAGE_KEY, TOP
+from xiumi_covers import compare_covers
 from xiumi_design import arrange
 from xiumi_edge import Session, edge
-from xiumi_layout import template_brief
+from xiumi_layout import STYLES, template_brief
 import xiumi_mcp as mcp
 from xiumi_plan import PlanError, bind_images, catalog, check_components, from_word, make_plan, slots_in
-from xiumi_proofs import phone_sheets, photo_sheets
+from xiumi_proofs import cover_proof, phone_sheets, photo_sheets
 from xiumi_reader import capture_albums, phone_widths
 from xiumi_runlog import append_entries, now
 from xiumi_sections import propose, reading, summarize
-from xiumi_templates import DRAFT, TemplateShop
+from xiumi_templates import DRAFT, PAPERS, TemplateShop
 
 
 def changed_paths(a, b, path=()):
@@ -68,9 +69,14 @@ def difference_kind(path, before, after):
             return "other"
     if not isinstance(before, str) or not isinstance(after, str):
         return "other"
-    if path[-3:] == ("_comp", "_viewport", "_FRONTVIEW") and all(
-            re.fullmatch(r"b\d+:[\da-f:]+", s) for s in (before, after)):
-        return "frontView"
+    if item and path[-3:] == ("_comp", "_viewport", "_FRONTVIEW"):
+        if all(re.fullmatch(r"b\d+:[\da-f:]+", s) for s in (before, after)):
+            return "frontView"
+        # Older favorites can acquire a versioned viewport when the server renders them.
+        # The one-way migration still needs explicit review and a fresh content audit.
+        if (re.fullmatch(r"(?:[0-9]{1,10}:){5}[0-9]{1,4}", before) and
+                re.fullmatch(r"b3:(?:[0-9]{1,16}:){5}[0-9]{1,4}:[0-9a-f]{40}", after)):
+            return "legacyFrontView"
     if ((cover or path[-1] == "src" and re.fullmatch(r"img\d+", str(path[-2]))) and
             before == "https:" + after and re.fullmatch(r"//img\.xiumi\.us/xmi/[^\s\\]+", after)):
         return "imageProtocol"
@@ -83,11 +89,14 @@ def render_rows(bound, inventory):
     for block in bound["blocks"]:
         original = inventory["groups"][block["source"]]["slots"]
         row = []
-        for index, slot in enumerate(slots_in(block)):
+        for index, slot in enumerate(block["slots"]):
             if slot is None:
                 row.append({"kind": original[index]["kind"], "decoration": True})
             elif slot["kind"] == "text":
                 row.extend(slot["paragraphs"])
+            elif slot["kind"] == "pair":
+                start = len(row)
+                row.extend(dict(image, pair=start) for image in slot["images"])
             else:
                 row.append(slot)
         rows.append(row)
@@ -106,6 +115,8 @@ def phone_refs(bound, inventory):
             ref = {"group":bound["replace"][0]+index, "part":part, "framed":framed}
             if value.get("kind") == "image":
                 ref.update(url=value["url"], role="image")
+                if "pair" in value:
+                    ref["pair"] = value["pair"]
             else:
                 ref.update(text="".join(r["text"] for r in value["runs"]), role=value["role"])
             refs.append(ref)
@@ -142,6 +153,13 @@ def timed(stage):
             return result
         return call
     return decorate
+
+
+def _local_result(task, *args, **kwargs):
+    """Record the worker's real finish time, independent of the UI wait."""
+    started = monotonic()
+    result = task(*args, **kwargs)
+    return result, now(), round((monotonic()-started)*1000)
 
 
 class FastLayout:
@@ -183,32 +201,138 @@ class FastLayout:
         self.shop.outline = self.outline
         return self.shop.select(tags)
 
+    def auto_sheet(self):
+        """On a fresh shop only, use a clear genre cue and one exact live purpose."""
+        if (not self.outline or not self.shop or self.session or self.shop.tags or
+                self.shop.filtered or self.shop.creation.exists()):
+            raise RuntimeError("SHEET_STATE 仅在新稿读完原稿、尚未选模时使用")
+        genre = self.outline["layout"]["genre"]
+        labels = self.shop.labels()
+        text = [p["text"][:90] for p in self.parts[:3] if p.get("text")]
+        if (not any(re.search(STYLES[genre][0], s) for s in text) or
+                labels.get("用途", []).count(genre) != 1 or
+                sum(group.count(genre) for group in labels.values()) != 1):
+            return {"next":"tags", "genre":genre}
+        sheet = self.sheet({"用途":genre})
+        return {"next":"pick" if sheet else "check", "tags":self.shop.tags, "sheet":sheet}
+
     @property
     def fit(self):
         return template_brief(self.outline, self.shop.batch) if self.shop and self.shop.batch else {}
 
     @timed("pick")
-    def pick(self, number):
-        return self.shop.pick(number)
+    def pick(self, number, *, covers=None, detect=True):
+        """Overlap optional local proofs with exactly one member preview."""
+        if covers is None:
+            return self.shop.pick(number)
+        paths = self._cover_files(covers)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            job = worker.submit(_local_result, compare_covers, paths, self.cache, detect=detect)
+            result = self.shop.pick(number)
+            try:
+                result["covers"], end, elapsed = job.result()
+            except (ImportError, OSError, ValueError):
+                # Keep the selected template. A cover problem is not a reason to reopen it.
+                self.note("cover_options","error",code="COVER_IMAGE")
+                result["covers"] = {"code":"COVER_IMAGE"}
+            else:
+                self.note("cover_options","ok",time=end,elapsed_ms=elapsed)
+            return result
 
     @timed("create")
     def create(self, *, reviewed, button="另存给自己", images=()):
-        if self.session or reviewed is not True or not self.shop.member_free():
-            raise RuntimeError("请先核对单套预览、账号与免费使用权益，仅新稿可建稿")
-        return self.connect(self.shop.create(button), images=images)
+        if self.session or reviewed is not True or not self.shop:
+            raise RuntimeError("请先核对单套预览、账号及现有权益，仅新稿可建稿")
+        # This private tab loads the pre-create list, then navigates to the
+        # independent server copy. Never repurpose a tab from the user's session.
+        prior = self.context.new_page()
+        try:
+            created = self.shop.create(button, prior_page=prior)
+            reusable = not prior.is_closed() and prior.url.partition("?")[0] == PAPERS
+            return self.connect(created, images=images, _check_page=prior if reusable else None)
+        finally:
+            if not prior.is_closed() and (not self.session or self.session.check.page is not prior):
+                prior.close()
 
-    def connect(self, created, *, images=()):
+    def connect(self, created, *, images=(), _check_page=None):
         match = DRAFT.fullmatch(created.url)
         if (not match or not self.shop.attempted or created.url in self.shop.existing or
                 self.shop.created_pages() != [created]):
             raise RuntimeError("请核对本次新建的唯一草稿")
-        return self.open(match.group(1), created, images=images)
+        return self.open(match.group(1), created, images=images, _check_page=_check_page)
+
+    @timed("prepare_article")
+    def prepare_article(self, *, replace, create=False, reviewed=False, button="另存给自己",
+                        images=(), upload=False, cover_file=None, **layout):
+        """Prepare a reviewable article from a chosen template or the current draft.
+
+        Creation and upload are independent opt-ins. Never infer a replacement range
+        on an existing draft, retry creation, compose, or approve a batch here.
+        """
+        if not self.parts or not self.outline or self.composed:
+            raise RuntimeError("ARTICLE_SOURCE 请先核对原稿和当前写入状态")
+        if type(create) is not bool or type(upload) is not bool:
+            raise ValueError("ARTICLE_OPTIONS 建稿和上传须明确指定")
+        if not isinstance(images, (list, tuple)) or images and (not create or upload or cover_file is not None):
+            raise ValueError("ARTICLE_IMAGES 已核对的提前上传编号仅用于新稿，不能同时要求按计划上传")
+        if images:
+            self._upload_paths(images)  # Validate the entire explicit batch before creating a draft.
+        if not (create and replace == "all") and (
+                not isinstance(replace, (list, tuple)) or len(replace) != 2 or
+                any(type(n) is not int or n < 0 for n in replace) or not replace[1]):
+            raise PlanError("INVALID_RANGE", "请指定已核实的示例起点和数量，只有本次新建才可选 all")
+        if cover_file is not None:
+            if not upload or not isinstance(cover_file, (str, Path)) or not cover_file or not Path(cover_file).is_file():
+                raise ValueError("COVER_FILE 仅在上传时传入已核实的封面文件")
+        if create:
+            # Reject misspelled layout arguments before any template click.
+            from inspect import signature
+            signature(arrange).bind(self.parts, None, self.outline, replace=replace,
+                                    **{k:v for k,v in layout.items() if k != "outline"})
+            try:
+                created = self.create(reviewed=reviewed, button=button, images=images)
+            except RuntimeError as exc:
+                code = str(exc).split(" ", 1)[0]
+                if (self.session or code not in {"DRAFT_REVIEW_REQUIRED", "DRAFT_UNCONFIRMED",
+                                                "CREATE_ATTEMPTED"}):
+                    raise
+                return {"next":"draft", "code":code, "candidate":self.shop.pending_link}
+            if replace == "all" and self.inventory:
+                replace = (0, len(self.inventory["groups"]))
+        if not self.session or self.session.baseline is None:
+            raise RuntimeError("ARTICLE_TARGET 请先接入并核对同一稿件的双页基线")
+        if not self.inventory:
+            return {"next":"components", "code":"NO_TEMPLATE", "draft":self.session.baseline["draft"],
+                    "uploadPending":bool(self.controls.uploading)}
+        if upload and self.controls.uploading:
+            raise RuntimeError("UPLOAD_PENDING 请核对先前的上传批次，重新规划时省略 upload")
+        self.plan = None
+        target = {"draft":self.session.baseline["draft"], "replace":replace}
+        if create:
+            target.update(title=created["title"], components=created["components"])
+        try:
+            plan = self.arrange(replace=replace, **layout)
+            staged = self.stage(**plan, upload=upload, cover_file=cover_file)
+        except PlanError as exc:
+            # Offer the existing inventory on structural errors. Bad source order,
+            # missing parts and all other input errors still fail without fallback.
+            if exc.code not in {"NO_BODY", "NO_HEADING", "FLOW_PATH", "FLOW_SLOTS", "FRAME_TEXT",
+                                "FRAME_SHAPE", "HEADING_SHAPE", "SLOT_MISMATCH", "AMBIGUOUS_IMAGE",
+                                "BORDER_REQUIRED", "PROTECTED_GROUP", "INVALID_RANGE", "IMAGE_SOURCE",
+                                "PAIR_SOURCE"}:
+                raise
+            return {**target, "next":"components", "code":exc.code, **exc.context,
+                    "uploadPending":bool(self.controls.uploading),
+                    "components":catalog(self.inventory["groups"])}
+        return {**target, "next":"plan", "stage":staged, "design":self.design,
+                "sourceCheck":(layout.get("outline") or self.outline).get("check", []),
+                **{k:plan[k] for k in ("groups","skip","captions","headings","splits") if k in plan}}
 
     @timed("target")
-    def open(self, draft, created=None, *, images=()):
+    def open(self, draft, created=None, *, images=(), _check_page=None):
         if self.session:
             raise RuntimeError("请核对已有目标稿，不重复打开")
-        self.session = Session(self.context, draft, self.log, created_page=created)
+        self.session = Session(self.context, draft, self.log, created_page=created, check_page=_check_page)
         self.editor = self.session.editor
         self.page = self.editor.page
         self.controls = Controls(self.editor)
@@ -341,11 +465,11 @@ class FastLayout:
         return {"submitted": False, "changed": []}
 
     @timed("source")
-    def source(self, parts, *, genre=None):
+    def source(self, parts, *, genre=None, _sizes=None):
         if self.composed or self.controls and self.controls.uploading:
             raise RuntimeError("已写入正文或有待确认的上传，请先核对或回退")
         parts = [dict(p, file=str(p["file"])) if p.get("file") else p for p in parts]
-        rows, outline = summarize(parts, genre)
+        rows, outline = summarize(parts, genre, sizes=_sizes)
         self.parts, self.outline, self.design = parts, outline, {}
         if self.shop:
             self.shop.outline = outline
@@ -377,6 +501,28 @@ class FastLayout:
     def photos(self):
         return photo_sheets(self.parts, self.cache)
 
+    def _cover_path(self, image):
+        if type(image) is int and 1 <= image <= len(self.parts):
+            image = self.parts[image-1].get("file")
+        if not isinstance(image, (str, Path)) or not image:
+            raise ValueError("COVER_IMAGE 请用原稿图片编号或封面本地路径")
+        return Path(image).resolve()
+
+    def _cover_files(self, images):
+        if not isinstance(images, (list,tuple)) or not 1 <= len(images) <= 6:
+            raise ValueError("COVER_COUNT 请提供 1 至 6 个封面候选")
+        return [self._cover_path(image) for image in images]
+
+    @timed("cover_options")
+    def cover_options(self, images, *, detect=True):
+        """Compare local crops in input order. Do not upload, select or change a cover."""
+        return compare_covers(self._cover_files(images), self.cache, detect=detect)
+
+    @timed("cover_preview")
+    def cover_preview(self, image):
+        """Local crop estimates from a source occurrence or a separate cover file."""
+        return cover_proof(self.context.browser, self._cover_path(image), self.cache)
+
     def _accept(self, matches):
         self._cache("matches.json", matches)
         missing = [Path(row["file"]).name for row in matches if row["status"] != "matched"]
@@ -390,21 +536,27 @@ class FastLayout:
         return self._accept(match_assets([Path(f) for f in receipts], {
             "receipts": [{"file": str(f), "url": url} for f, url in receipts.items()]}))
 
-    @timed("upload")
-    def upload(self, images):
-        if not images or self.session.baseline is None or self.composed:
-            raise ValueError("请在已核验的草稿中选择本稿的图片编号")
+    def _upload_paths(self, images):
         paths = {}
         for i in images:
             if type(i) is not int or not 1 <= i <= len(self.parts) or not self.parts[i-1].get("file"):
                 raise ValueError(f"原稿图片编号有误 {i}")
             path = Path(self.parts[i-1]["file"]).resolve(strict=True)
             if str(path) not in self.assets:
+                if not path.is_file() or path.suffix.lower() not in (".jpg",".jpeg",".png",".gif"):
+                    raise ValueError(f"ARTICLE_IMAGES 请核对原稿图片格式 {i}")
                 paths[path] = None
-        return self.controls.upload(list(paths)) if paths else {"selected": 0}
+        return list(paths)
+
+    @timed("upload")
+    def upload(self, images):
+        if not images or self.session.baseline is None or self.composed:
+            raise ValueError("请在已核验的草稿中选择本稿的图片编号")
+        paths = self._upload_paths(images)
+        return self.controls.upload(paths) if paths else {"selected": 0}
 
     @timed("prepare")
-    def stage(self, groups, replace, *, upload=False, **options):
+    def stage(self, groups, replace, *, upload=False, cover_file=None, **options):
         if self.composed or self.session.baseline is None or not self.inventory:
             raise RuntimeError("请确认模板组和当前写入状态")
         self.plan = None
@@ -413,8 +565,14 @@ class FastLayout:
         plan["fingerprint"] = self.inventory["fingerprint"]
         files = list(dict.fromkeys(s["file"] for b in plan["blocks"] for s in slots_in(b)
                                   if s and s["kind"] == "image" and s["file"] not in self.assets))
+        if cover_file is not None:
+            if not upload or not isinstance(cover_file, (str, Path)) or not cover_file:
+                raise ValueError("COVER_FILE 仅在 upload=True 时将已确认的封面文件随正文上传")
+            cover = str(Path(cover_file).resolve(strict=True))
+            if cover not in self.assets and cover not in files:
+                files.append(cover)
         if upload and files:
-            self.controls.upload(files)
+            self._stage_upload(files)
         # The browser continues the transfer while Python persists the plan and
         # the editor checks component paths. Playwright itself stays on one thread.
         self._cache("plan.json", plan)
@@ -423,12 +581,63 @@ class FastLayout:
             if self.editor.state()["fingerprint"] != plan["fingerprint"]:
                 self.plan = None
                 raise RuntimeError("STALE_DRAFT 请核对画布，传图可能已完成，勿重传")
-        return {"groups": len(groups), "unbound": len(files),
-                "uploadPending": bool(self.controls.uploading)}
+        result = {"groups":len(groups), "unbound":len(files),
+                  "uploadPending":bool(self.controls.uploading)}
+        if self.controls.uploading:
+            pending = set(self.controls.uploading[0])
+            missing = {Path(file) for file in files} - pending
+            if missing:
+                result["outsideBatch"] = [i for i,p in enumerate(self.parts,1)
+                                          if p.get("file") and Path(p["file"]).resolve() in missing]
+        return result
+
+    @timed("upload")
+    def _stage_upload(self, files):
+        return self.controls.upload(files)
 
     @timed("collect")
     def collect(self, receipts=(), *, verified_batch=False):
         return self._accept(self.controls.collect(receipts, verified_batch=verified_batch))
+
+    @timed("assemble")
+    def assemble(self, *, checked, title, desc, account, names=None, cover_file=None,
+                 receipts=(), verified_batch=False):
+        """Complete a reviewed stage up to visual review. Never upload, save or retry."""
+        if (checked is not True or not self.plan or self.composed or self.signed or self.fields
+                or self.session.baseline is None or self.controls.footer_attempted):
+            raise RuntimeError("ASSEMBLY_STATE 请先核对排版计划，已写入的步骤请勿重复")
+        if (not isinstance(account, str) or account not in CARDS or
+                not isinstance(title, str) or not title.strip() or not isinstance(desc, str)):
+            raise ValueError("ARTICLE_FIELDS 请明确名片并核对标题和摘要")
+        if names is not None and (not isinstance(names, dict) or any(
+                not isinstance(k, str) or not re.fullmatch(r"[\u3400-\u9fff]{1,10}", k)
+                or k == "微信公众号" or not isinstance(v, str) for k,v in names.items())):
+            raise ValueError("INVALID_ROLE 请核对落款字段和姓名")
+        if self.controls.uploading:
+            if verified_batch is not True and not receipts:
+                raise RuntimeError("RECEIPTS_REQUIRED 请核对本次上传批次或提供逐图回执")
+            matches = self.collect(receipts, verified_batch=verified_batch is True)
+            if matches["unconfirmed"]:
+                return {"next":"receipts", **matches}
+        elif receipts:
+            raise ValueError("NO_UPLOAD 没有待核对的上传批次，已有图片请先用 reuse 核对")
+        if cover_file is not None:
+            if not isinstance(cover_file, (str, Path)) or not cover_file:
+                raise ValueError("COVER_FILE 请提供已核对的封面文件路径")
+            cover_file = Path(cover_file).resolve(strict=True)
+            if str(cover_file) not in self.assets:
+                raise ValueError("COVER_UNCONFIRMED 封面未匹配，请在写入前确认")
+        written = self.compose(checked=True)
+        report = self.audit()
+        result = {"next":"body", "written":written, "audit":report}
+        if report["issues"] or report["warnings"]:
+            return result
+        # The verified gallery is still visible immediately after collect.
+        # Set the cover before switching the sidebar to the original favorites.
+        result["metadata"] = self.metadata(title, desc, cover_file)
+        result["footer"] = self.insert_footer(account, names)
+        result["next"] = "review"
+        return result
 
     @timed("compose")
     def compose(self, *, checked):
@@ -567,6 +776,38 @@ class FastLayout:
         self._cache("before-save.json", self.plan if self._resumed else bind_images(self.plan, self.assets))
         return self._comparison(self.session.save(skip_own_recovery=skip_own_recovery, audited=audited))
 
+    def save_verified(self, *, checked, skip_own_recovery=False, capture=False):
+        """Save once after review. Optional phone capture only for an exact, clean copy."""
+        saved = self.save(checked=checked, skip_own_recovery=skip_own_recovery)
+        return self._verify_copy(saved, capture=capture)
+
+    def recheck_verified(self):
+        """Resume after a save attempt without writing, previewing or saving again."""
+        return self._verify_copy(self.recheck_save(), capture=False)
+
+    def _verify_copy(self, saved, *, capture):
+        if not saved["receipt"] or not (saved["identical"] or saved.get("reviewable")):
+            return {"next":"compare", "save":saved}
+        report = self.audit(reopened=True)
+        result = {"next":"compare", "save":saved, "audit":report}
+        if not saved["identical"] or report["issues"] or report["warnings"]:
+            return result
+        result["next"] = "preview"
+        if capture is True:
+            from playwright.sync_api import TimeoutError as BrowserTimeout
+            try:
+                boards = self.preview(grouped=True)
+            except BrowserTimeout:
+                return {**result, "code":"PREVIEW_TIMEOUT"}
+            except RuntimeError as exc:
+                code = str(exc).split(" ", 1)[0]
+                if code not in {"PREVIEW_UNAVAILABLE", "PREVIEW_INCOMPLETE", "PREVIEW_UNSTABLE"}:
+                    raise
+                return {**result, "code":code}
+            result.update(next="inspect", boards=boards, focus=self.focus, albums=self.albums,
+                          widths=[r["width"] for r in self.widths if r["check"]])
+        return result
+
     @timed("recheck_save")
     def recheck_save(self):
         if not self.session:
@@ -593,21 +834,27 @@ class FastLayout:
                          (self.session.expected_file, self.session.reopened_file)]
             paths = list(changed_paths(*snapshots))
             self._cache("differences.json", paths)
-            kinds = {}
+            kinds, locations, unknown = {}, {}, []
             for path in paths:
                 kind = difference_kind(path, *snapshots)
                 kinds[kind] = kinds.get(kind, 0) + 1
+                if kind == "other":
+                    unknown.append(path)
+                place = path[1] if path[0] == "items" and len(path)>1 else path[0]
+                locations.setdefault(kind, {})[place] = None
             item_change = any(path[:1] == ("items",) for path in paths)
             self.reviewable = (bool(paths) and "other" not in kinds and
                                item_change == ("fingerprint" in diff) and
                                before["fingerprint"]["groups"] == after["fingerprint"]["groups"])
-            result.update(changes=len(paths), first=paths[:6], kinds=kinds,
-                          reviewable=self.reviewable)
+            result.update(changes=len(paths), first=(unknown or paths)[:6], kinds=kinds,
+                          locations={k:list(v) for k,v in locations.items()}, reviewable=self.reviewable)
         self.note("reopen", "error" if diff else "ok", different=diff, receipt=saved["receipt"],
                   kinds=result.get("kinds", {}), reviewable=self.reviewable)
         return result
 
     def _verified_pages(self, reviewed_differences):
+        if self.saved and not self.saved["receipt"]:
+            raise RuntimeError("SAVE_RECEIPT_REQUIRED 缺少保存回执，请只读核对，勿重复保存或触发预览")
         if not self.saved or not (self.saved["identical"] or (
                 self.reviewable and reviewed_differences is True and self.reopened_checked)):
             raise RuntimeError("请先核对保存与重开差异，勿重复点击保存")
@@ -653,10 +900,15 @@ class FastLayout:
         refs = phone_refs(self.plan if self._resumed else bind_images(self.plan, self.assets), self.inventory)
         labels = {role:[r["text"] for r in refs if r["role"] == role] for role in ("heading", "caption")}
         self.shots = reader.preview_shots(self.cache)
-        self.albums = capture_albums(reader, self.cache)
-        self._cache("albums.json", self.albums)
-        self.widths = phone_widths(reader, labels["heading"], widths, labels["caption"],
-                                   expected=refs, evidence=self.cache if focus else None)
+        # Only stable PNGs leave the browser thread. Wait for the worker even on
+        # a failed width check, so a retry cannot overwrite inputs still in use.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            boards = worker.submit(phone_sheets, self.shots) if grouped and len(self.shots) > 1 else None
+            self.albums = capture_albums(reader, self.cache)
+            self._cache("albums.json", self.albums)
+            self.widths = phone_widths(reader, labels["heading"], widths, labels["caption"],
+                                       expected=refs, evidence=self.cache if focus else None)
+            review = boards.result() if boards else self.shots
         self.focus = list(dict.fromkeys(self.cache / n["shot"] for row in self.widths
                                         for n in row["visual"]["notes"] if "shot" in n))
         self.note("phone_check", "ok", widths=[row["width"] for row in self.widths],
@@ -664,16 +916,16 @@ class FastLayout:
                   albums=len(self.albums), album_review=[a["shot"] for a in self.albums
                       if not a["last"] or a["missed"] or a["clipped"]])
         self._cache("widths.json", self.widths)
-        return phone_sheets(self.shots) if grouped else self.shots
+        return review
 
 
-def prepare_word(docx, cache):
-    """Overlap a single sheet of source photos with Edge startup. Larger sets stay on demand."""
+def prepare_word(docx, cache, *, sizes=None):
+    """Prepare ordered source sheets during Edge startup, one bounded page at a time."""
     parts, warnings = from_word(docx, cache / "word")
     proofs = None
-    if 0 < sum("file" in p for p in parts) <= 12:
+    if any("file" in p for p in parts):
         try:
-            proofs = photo_sheets(parts, cache)
+            proofs = photo_sheets(parts, cache, sizes=sizes)
         except (ImportError, OSError) as exc:
             warnings.append(f"未生成原稿照片预览，请查看原图 ({type(exc).__name__})")
     return parts, warnings, proofs
@@ -683,13 +935,17 @@ def console(args):
     # Only local DOCX parsing and photo review run on a worker. Keep tabs on one thread.
     cache = args.log.parent / "cache"
     with ThreadPoolExecutor(max_workers=1) as worker:
-        source = worker.submit(prepare_word, args.docx, cache) if args.docx else None
+        # Only the first read of this extraction can reuse the sheet's EXIF-aware
+        # measurements. Never carry measurements across calls to fast.source().
+        sizes = {}
+        source = worker.submit(_local_result, prepare_word, args.docx, cache, sizes=sizes) if args.docx else None
         with edge(args.visible) as context:
             fast = FastLayout(context, args.log)
             print(fast.open(args.draft) if args.draft else fast.labels(), flush=True)
             if source:
-                parts, warnings, proofs = source.result()
-                fast.source(parts)
+                (parts, warnings, proofs), end, elapsed = source.result()
+                fast.note("read_word","ok",time=end,elapsed_ms=elapsed)
+                fast.source(parts, _sizes=sizes)
                 print(fast.reading if len(fast.reading) <= 5000 else
                       fast.reading[:5000] + "\n…请用 print(fast.reading) 核对全文", flush=True)
                 print("共", len(parts), "项，结构建议", fast.outline, warnings, flush=True)
@@ -697,5 +953,12 @@ def console(args):
                     print("原稿照片", proofs, flush=True)
                 elif fast.outline["images"]:
                     print("用 fast.photos() 分页检查原稿照片，或逐张查看原图。", flush=True)
+                if args.auto_sheet:
+                    from playwright.sync_api import Error as BrowserError
+                    try:
+                        print(fast.auto_sheet(), flush=True)
+                    except (RuntimeError, ValueError, BrowserError) as exc:
+                        # Keep the live tab and extracted source available for manual recovery.
+                        print("未完成选模，核对页面筛选状态和本轮标签。", str(exc).splitlines()[0], flush=True)
             code.interact(banner="使用 fast、cache。fast.page 为当前页。核对原稿和账号后再操作。",
                           local={"fast": fast, "cache": cache}, exitmsg="")
